@@ -30,13 +30,18 @@ test("image fix: no external tower image paths remain; all 11 images inlined", (
   assert.ok(HTML.includes("onerror"), "no onerror fallback present");
 });
 
-test("image fix: the 11 reference webp files exist and decode", () => {
+// The 11 reference webps were never committed (assets/areas/ is empty in
+// the repo); validate the inlined payloads instead, which are the images
+// the page actually serves. The webps can be committed later by web-UI
+// upload if wanted; this test must not depend on them.
+test("image fix: the 11 inlined tower images decode as WebP", () => {
   for (const id of TOWER_IDS) {
-    const f = path.join(ROOT, "assets", "areas", `${id}.webp`);
-    assert.ok(fs.existsSync(f), `missing assets/areas/${id}.webp`);
-    const buf = fs.readFileSync(f);
-    assert.equal(buf.subarray(0, 4).toString("ascii"), "RIFF", `${id}.webp is not WebP`);
-    assert.ok(buf.length > 5000, `${id}.webp suspiciously small`);
+    const m = HTML.match(new RegExp(`"${id}": "data:image/webp;base64,([A-Za-z0-9+/=]+)"`));
+    assert.ok(m, `no inlined data-URI for ${id}`);
+    const buf = Buffer.from(m[1], "base64");
+    assert.equal(buf.subarray(0, 4).toString("ascii"), "RIFF", `${id} inlined image is not WebP`);
+    assert.equal(buf.subarray(8, 12).toString("ascii"), "WEBP", `${id} inlined image is not WebP`);
+    assert.ok(buf.length > 5000, `${id} inlined image suspiciously small (${buf.length} bytes)`);
   }
 });
 
@@ -77,6 +82,41 @@ test("floor model: one floor per service, elevator + floor camera API", () => {
   assert.ok(HTML.includes("floor: function(arg)"), "__HC3D.floor missing");
   assert.ok(HTML.includes("showInterior"), "3D interior show/hide missing");
   assert.ok(HTML.includes("hideInterior"), "3D interior hide missing");
+});
+
+function fnBody(src, decl) {
+  const start = src.indexOf(decl);
+  assert.ok(start > -1, `${decl} not found`);
+  const open = src.indexOf("{", start);
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") { depth--; if (depth === 0) return src.slice(open, i + 1); }
+  }
+  assert.fail(`${decl} body not closed`);
+}
+
+test("gallery sync: selecting a district while the detail panel is open re-renders the panel", () => {
+  // selectDistrict must refresh the open panel, otherwise "Check it"
+  // receipts the newly selected tower while the panel shows the old one.
+  // NOTE: a plain includes() check is not enough here: the lens-change
+  // handler already contains the same one-liner. Pin it inside
+  // selectDistrict itself.
+  const body = fnBody(HTML, "function selectDistrict(id, focusPanel){");
+  assert.ok(body.includes('if(state.view === "district"){ renderDetail(); }'),
+    "selectDistrict does not re-render the open detail panel");
+});
+
+test("interiors: hideInterior disposes GPU resources", () => {
+  const body = fnBody(HTML, "function hideInterior(){");
+  assert.ok(body.includes("obj.geometry.dispose()"), "hideInterior does not dispose geometries");
+  assert.ok(body.includes("m.dispose()"), "hideInterior does not dispose materials");
+});
+
+test("interiors: entering a tower builds its cutaway on floor 1", () => {
+  const body = fnBody(HTML, "function buildFloors(n){");
+  assert.ok(body.includes("setFloor(0, {});"),
+    "buildFloors still silences the initial floor (no interior on entry)");
 });
 
 test("activity display is wired to the real event log and labeled honestly", () => {

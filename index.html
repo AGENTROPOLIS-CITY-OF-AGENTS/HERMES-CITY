@@ -1376,7 +1376,11 @@
           b.addEventListener("click", function(){ setFloor(i, {}); });
           btns.appendChild(b);
         });
-        setFloor(0, { silent: true });
+        /* Non-silent: the initial floor must also move the camera and
+           build the cutaway interior. Silent left F1 marked current with
+           no 3D interior on entry, and a lens change left the camera on
+           the old floor while the controls said F1. */
+        setFloor(0, {});
       }
       function setFloor(i, opts){
         opts = opts || {};
@@ -1523,6 +1527,10 @@
         hc3d("select", id);
         emit("component_inspected", { district:id });
         if(focusPanel){ emit("interaction_started", { action:"select", district:id }); }
+        /* Gallery sync: if the detail panel is already open, re-render it
+           for the newly selected tower, so the panel and any later receipt
+           ("Check it") can never disagree about which tower is shown. */
+        if(state.view === "district"){ renderDetail(); }
       }
 
       function applyIntentDim(){
@@ -2640,7 +2648,21 @@ say("<b>Tap what you came to do.</b>",
          and an elevator car on the current floor. */
       var interiorGroup = null;
       function hideInterior(){
-        if(interiorGroup){ scene.remove(interiorGroup); interiorGroup = null; }
+        if(!interiorGroup) return;
+        scene.remove(interiorGroup);
+        /* Dispose GPU resources: three.js releases nothing on
+           scene.remove, so browsing floors accumulated geometries,
+           materials and textures for the whole session. Materials are
+           created fresh per showInterior call, so none is shared
+           across groups and disposing here is safe. */
+        interiorGroup.traverse(function(obj){
+          if(obj.geometry) obj.geometry.dispose();
+          if(obj.material){
+            var mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            mats.forEach(function(m){ if(m.map) m.map.dispose(); m.dispose(); });
+          }
+        });
+        interiorGroup = null;
       }
       function showInterior(id, floorIdx, total){
         hideInterior();
