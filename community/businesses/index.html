@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Discover reviewed business listings in the AGENTROPOLIS Docking District.">
+  <title>Business Directory | HERMES Community</title>
+  <link rel="stylesheet" href="../../styles.css">
+</head>
+<body>
+  <div class="grid-bg" aria-hidden="true"></div>
+  <header class="nav">
+    <a class="brand" href="../"><span class="brand-mark">HC</span><span>HERMES COMMUNITY</span></a>
+    <nav aria-label="Primary"><a href="../">Community</a><a href="../../">City</a></nav>
+  </header>
+  <main class="subpage-main">
+    <section class="section page-hero">
+      <p class="eyebrow">Docking District · Discovery</p>
+      <h1>Business directory</h1>
+      <p class="lede">Explore reviewed business listings by industry and location. A listing does not imply partnership or endorsement.</p>
+    </section>
+    <section class="section" aria-labelledby="list-heading">
+      <h2 id="list-heading">Listings</h2>
+      <div id="filters" hidden>
+        <label>Industry <select id="industry"><option value="">All industries</option></select></label>
+        <label>Location <select id="location"><option value="">All locations</option></select></label>
+      </div>
+      <p id="status" role="status">No listings are available.</p>
+      <div id="results" class="cards"></div>
+    </section>
+  </main>
+  <footer class="footer"><p>HERMES Community by WIRED CHAOS. Directory records are governed by AGENTROPOLIS-DOCK.</p></footer>
+  <script type="module" src="./directory.js"></script>
+</body>
+</html>

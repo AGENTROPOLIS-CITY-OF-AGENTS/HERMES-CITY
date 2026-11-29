@@ -239,6 +239,16 @@ def verify(site, allow=None):
                 fails.append("denylisted: %s (%s)" % (rel, why))
             with open(full, "rb") as fh:
                 data = fh.read()
+            if rel == "community/businesses/directory.json":
+                # The P0 shell must not publish unreviewed records or private preview bytes.
+                try:
+                    projection = json.loads(data)
+                    if (type(projection) is not dict or set(projection) != {"version", "entries"}
+                            or type(projection["version"]) is not int or projection["version"] != 1
+                            or projection["entries"] != []):
+                        raise ValueError("not the empty projection")
+                except (ValueError, UnicodeError):
+                    fails.append("business directory publication denied: P0 requires an empty projection")
             text = data.decode("utf-8", errors="ignore")
             for name, pattern in SECRET_PATTERNS:
                 match = pattern.search(text)
