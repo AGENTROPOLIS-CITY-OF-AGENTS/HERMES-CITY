@@ -95,6 +95,14 @@ class PagesArtifactGate(unittest.TestCase):
         for rel in DENYLIST:
             self.assertIn(rel, out)
 
+    def test_business_directory_preview_cannot_publish(self):
+        self.put("community/businesses/directory.json", '{"version":1,"entries":[{"id":"fixture"}]}')
+        self.assert_gate(False, "business directory publication denied")
+
+    def test_business_directory_version_must_be_integer(self):
+        self.put("community/businesses/directory.json", '{"version":true,"entries":[]}')
+        self.assert_gate(False, "business directory publication denied")
+
     def test_non_allowlisted_public_looking_file_fails(self):
         self.put("docs/roadmap.md")
         self.assert_gate(False, "not allowlisted: docs/roadmap.md")
