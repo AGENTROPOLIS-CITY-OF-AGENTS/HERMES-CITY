@@ -330,6 +330,47 @@ def is_regular_file(path):
     return st is not None and statmod.S_ISREG(st.st_mode)
 
 
+# Windows junctions and volume mount points are directories with this
+# attribute. lstat reports them as S_ISDIR, not S_ISLNK, so they need a
+# separate check. Harmless on POSIX, where the attribute is absent.
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def is_regular_dir(path):
+    """True only for a real directory. Does not follow symlinks or junctions."""
+    st = _lstat(path)
+    if st is None:
+        return False
+    if statmod.S_ISLNK(st.st_mode):
+        return False
+    if not statmod.S_ISDIR(st.st_mode):
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    return True
+
+
+def fixture_root_problems(root, label="preservation fixture root"):
+    """Return problems if root is not a regular directory.
+
+    os.walk(..., followlinks=False) still follows a symlink or junction
+    when that path is the walk root, so callers must lstat the root
+    before walking or reading children through it.
+    """
+    root = pathlib.Path(root)
+    kind, extra = classify_entry(root)
+    if kind == "missing":
+        return [f"missing {label}"]
+    if kind == "symlink":
+        return [f"{label} is a symlink (target={extra!r}); refusing to follow"]
+    if kind != "dir":
+        return [f"{label} is not a directory ({kind})"]
+    if not is_regular_dir(root):
+        return [f"{label} is a reparse point or junction; refusing to follow"]
+    return []
+
+
 def classify_entry(path):
     """Return (kind, extra) using lstat only: file, dir, symlink, other, missing."""
     path = pathlib.Path(path)
@@ -352,11 +393,16 @@ def classify_entry(path):
 def iter_tree_entries(root):
     """Yield (path, relposix) for entries under root. Does not follow symlinks.
 
-    Directory symlinks are yielded as entries and are not descended into, so
-    a symlink pointing at a large tree cannot inflate a snapshot or copy.
+    A symlink, junction, or other non-regular-directory root is not walked
+    at all (os.walk would otherwise follow it even with followlinks=False).
+    Directory symlinks under a regular root are yielded as entries and are
+    not descended into, so a symlink pointing at a large tree cannot inflate
+    a snapshot or copy.
     """
     root = pathlib.Path(root)
-    if _lstat(root) is None:
+    # followlinks=False does not protect a symlink/junction supplied as
+    # the walk root; refuse to descend into a non-regular directory.
+    if not is_regular_dir(root):
         return
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, topdown=True):
         dpath = pathlib.Path(dirpath)
@@ -428,7 +474,11 @@ def verify_preserved(root, expected):
     or directory symlinks (lstat; symlinks are never followed).
     """
     root = pathlib.Path(root)
-    problems = []
+    problems = list(fixture_root_problems(root))
+    if problems:
+        # Do not read children through a symlink/junction root; those
+        # leaf hashes can match even though the root was replaced.
+        return problems
     for rel, (digest, size) in sorted(expected.items()):
         path = root / rel
         kind, _extra = classify_entry(path)
@@ -460,6 +510,8 @@ def copy_tree_no_follow(src, dst, dirs_exist_ok=False):
     """
     src = pathlib.Path(src)
     dst = pathlib.Path(dst)
+    if not is_regular_dir(src):
+        raise OSError(f"not a regular directory: {src}")
     if dst.exists() and not dirs_exist_ok:
         raise FileExistsError(str(dst))
     dst.mkdir(parents=True, exist_ok=True)
@@ -507,6 +559,14 @@ def test_positive_existing_receipts_intact():
     check(sum(1 for a in manifest.get("artifacts", []) if a.get("role") == "memory") == 1,
           "Manifest declares exactly one memory artifact", cat)
 
+    # The fixture root itself must be a regular directory. A symlink or
+    # junction here would be followed by os.walk and by child path reads,
+    # so leaf sha256 checks cannot be trusted until the root is verified.
+    root_problems = fixture_root_problems(PRESERVATION_ROOT)
+    check(not root_problems,
+          "Preservation fixture root is a regular directory (not a symlink or junction)",
+          cat, "; ".join(root_problems))
+
     # Existence + size + sha256 + content markers of the tracked fixtures.
     for rel, (digest, size) in PINNED_PRESERVED_ARTIFACTS.items():
         path = PRESERVATION_ROOT / rel
@@ -516,7 +576,11 @@ def test_positive_existing_receipts_intact():
         # Read markers only from regular, non-symlink files (condition B/C).
         # A directory or symlink substitution must FAIL this check, not abort
         # the runner with IsADirectoryError before reports are written.
-        if is_regular_file(path):
+        if root_problems:
+            check(False,
+                  f"Content integrity markers (synthetic label, LF-only): {rel}", cat,
+                  "fixture root is not a regular directory")
+        elif is_regular_file(path):
             data = read_regular_file_bytes(path)
             check(SYNTHETIC_MARKER in data and b"\r\n" not in data,
                   f"Content integrity markers (synthetic label, LF-only): {rel}", cat)
@@ -554,39 +618,51 @@ def test_positive_existing_receipts_intact():
 
     # Preservation across a full triad run in an isolated workspace that
     # already holds the historical receipts + memory entry.
+    # copy_tree_no_follow refuses to follow a symlink/junction root, so
+    # record failures instead of raising when the source root is invalid.
     source_before = snapshot_tree(PRESERVATION_ROOT)
-    with tempfile.TemporaryDirectory(prefix="triad_preserve_") as tmpdir:
-        ws = pathlib.Path(tmpdir)
-        copy_tree_no_follow(PRESERVATION_ROOT, ws, dirs_exist_ok=True)
-        before = snapshot_tree(ws)
-        receipts_dir = ws / "receipts" / "neuro"
-        memory_dir = ws / "memory" / "genesis-rag-growth"
-        packet = hermes_strategy("create triad-smoke-test.txt",
-                                 receipt_destination=str(receipts_dir),
-                                 memory_target=str(memory_dir))
-        out_dir = ws / "out"
-        out_dir.mkdir()
-        expected_content = "AGENTROPOLIS TRIAD ONLINE\n"
-        evidence = nemoclaw_execute(packet, out_dir, expected_content)
-        validation = nemotron_validate(evidence, expected_content, 26, out_dir, "triad-smoke-test.txt")
-        new_receipt = receipts_dir / "triad-regression-run.txt"
-        new_receipt.write_bytes(
-            f"verdict: {validation['verdict']}\nsha256: {evidence['sha256']}\n".encode("utf-8"))
-        new_memory = memory_dir / "triad-regression-run.md"
-        new_memory.write_bytes(b"- source: nemotron-validator\n- verified: true\n")
-        after = snapshot_tree(ws)
+    if root_problems:
+        for name in (
+            "Triad run inside preserved workspace: NEMOTRON PASS",
+            "Triad run deleted no preserved artifact",
+            "Triad run mutated no preserved artifact",
+            "Triad run added only its own artifact, receipt and memory entry",
+            "Preserved artifacts still match pinned sha256 after triad run",
+        ):
+            check(False, name, cat, "fixture root is not a regular directory")
+    else:
+        with tempfile.TemporaryDirectory(prefix="triad_preserve_") as tmpdir:
+            ws = pathlib.Path(tmpdir)
+            copy_tree_no_follow(PRESERVATION_ROOT, ws, dirs_exist_ok=True)
+            before = snapshot_tree(ws)
+            receipts_dir = ws / "receipts" / "neuro"
+            memory_dir = ws / "memory" / "genesis-rag-growth"
+            packet = hermes_strategy("create triad-smoke-test.txt",
+                                     receipt_destination=str(receipts_dir),
+                                     memory_target=str(memory_dir))
+            out_dir = ws / "out"
+            out_dir.mkdir()
+            expected_content = "AGENTROPOLIS TRIAD ONLINE\n"
+            evidence = nemoclaw_execute(packet, out_dir, expected_content)
+            validation = nemotron_validate(evidence, expected_content, 26, out_dir, "triad-smoke-test.txt")
+            new_receipt = receipts_dir / "triad-regression-run.txt"
+            new_receipt.write_bytes(
+                f"verdict: {validation['verdict']}\nsha256: {evidence['sha256']}\n".encode("utf-8"))
+            new_memory = memory_dir / "triad-regression-run.md"
+            new_memory.write_bytes(b"- source: nemotron-validator\n- verified: true\n")
+            after = snapshot_tree(ws)
 
-        removed, added, changed = diff_snapshots(before, after)
-        check(validation["verdict"] == "PASS", "Triad run inside preserved workspace: NEMOTRON PASS", cat)
-        check(not removed, "Triad run deleted no preserved artifact", cat, f"removed: {removed}")
-        check(not changed, "Triad run mutated no preserved artifact", cat, f"changed: {changed}")
-        check(set(added) == {"out/triad-smoke-test.txt",
-                             "receipts/neuro/triad-regression-run.txt",
-                             "memory/genesis-rag-growth/triad-regression-run.md"},
-              "Triad run added only its own artifact, receipt and memory entry", cat,
-              f"added: {added}")
-        check(not verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS),
-              "Preserved artifacts still match pinned sha256 after triad run", cat)
+            removed, added, changed = diff_snapshots(before, after)
+            check(validation["verdict"] == "PASS", "Triad run inside preserved workspace: NEMOTRON PASS", cat)
+            check(not removed, "Triad run deleted no preserved artifact", cat, f"removed: {removed}")
+            check(not changed, "Triad run mutated no preserved artifact", cat, f"changed: {changed}")
+            check(set(added) == {"out/triad-smoke-test.txt",
+                                 "receipts/neuro/triad-regression-run.txt",
+                                 "memory/genesis-rag-growth/triad-regression-run.md"},
+                  "Triad run added only its own artifact, receipt and memory entry", cat,
+                  f"added: {added}")
+            check(not verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS),
+                  "Preserved artifacts still match pinned sha256 after triad run", cat)
     check(snapshot_tree(PRESERVATION_ROOT) == source_before,
           "Tracked fixture sources unchanged by test run", cat)
 
@@ -597,6 +673,27 @@ def test_negative_preservation_detects_tampering():
     cat = "NEGATIVE"
     receipt = "receipts/neuro/triad-smoke-03-nemotron-validation.txt"
     memory = "memory/genesis-rag-growth/triad-smoke-test-20260801.md"
+    # Do not follow a substituted source root just to build tamper copies.
+    source_root_problems = fixture_root_problems(PRESERVATION_ROOT)
+    if source_root_problems:
+        check(True,
+              "Fixture root replaced by symlink to identical tree detected", cat,
+              "; ".join(source_root_problems))
+        for name in (
+            "Same-name, same-size verdict rewrite: filename check passes, hash check FAILS",
+            "Single-bit mutation detected by sha256 (size unchanged)",
+            "Deleted receipt detected",
+            "Truncated memory entry detected",
+            "Artifact replaced by directory detected",
+            "Unexpected new file in receipt store detected by snapshot diff",
+            "Dangling symlink in receipt store detected by snapshot (not followed)",
+            "Directory symlink recorded without following the target",
+            "Artifact replaced by dangling symlink detected",
+            "Artifact replaced by symlink to identical copy detected",
+        ):
+            check(False, name, cat,
+                  "cannot copy; fixture root is not a regular directory")
+        return
     with tempfile.TemporaryDirectory(prefix="triad_tamper_") as tmpdir:
         def fresh(name):
             ws = pathlib.Path(tmpdir) / name
@@ -718,6 +815,24 @@ def test_negative_preservation_detects_tampering():
             check(any("not a regular file" in x and receipt in x for x in problems),
                   "Artifact replaced by symlink to identical copy detected", cat,
                   f"problems: {problems}")
+
+        # Replacing the fixture root itself with a symlink to an identical
+        # outside tree must fail. os.walk(followlinks=False) would otherwise
+        # follow that root, and leaf sha256 checks would still pass.
+        outside = pathlib.Path(tmpdir) / "identical_outside_root"
+        copy_tree_no_follow(PRESERVATION_ROOT, outside)
+        ws = pathlib.Path(tmpdir) / "replaced_root"
+        copy_tree_no_follow(PRESERVATION_ROOT, ws)
+        shutil.rmtree(ws)
+        ok, _ = try_symlink(str(outside), ws,
+                            "Fixture root replaced by symlink to identical tree detected")
+        if ok:
+            problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+            root_problems = fixture_root_problems(ws)
+            check(bool(root_problems) and bool(problems)
+                  and any("refusing to follow" in x for x in problems),
+                  "Fixture root replaced by symlink to identical tree detected", cat,
+                  f"root_problems={root_problems} problems={problems}")
 
 def test_positive_nemotron_verdicts():
     """Verify NEMOTRON can issue PASS, FAIL, and QUARANTINE."""
@@ -958,6 +1073,8 @@ REQUIRED_PRESERVATION_TEST_NAMES = frozenset([
     "Directory symlink recorded without following the target",
     "Artifact replaced by dangling symlink detected",
     "Artifact replaced by symlink to identical copy detected",
+    "Preservation fixture root is a regular directory (not a symlink or junction)",
+    "Fixture root replaced by symlink to identical tree detected",
 ])
 
 
