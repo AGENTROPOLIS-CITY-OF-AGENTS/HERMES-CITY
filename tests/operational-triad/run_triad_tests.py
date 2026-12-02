@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import shutil
+import stat as statmod
 import sys
 import tempfile
 import time
@@ -45,22 +46,31 @@ REPORT_ASCII_PATH = SCRIPT_DIR / "test_report.txt"
 # ---------------------------------------------------------------------------
 
 class TestResult:
-    def __init__(self, name, category, passed, detail=""):
+    def __init__(self, name, category, passed, detail="", skipped=False):
         self.name = name
         self.category = category
         self.passed = passed
         self.detail = detail
+        self.skipped = skipped
         self.timestamp = datetime.now(timezone.utc).isoformat()
 
 results: list[TestResult] = []
 
-def record(name, category, passed, detail=""):
-    results.append(TestResult(name, category, passed, detail))
+def record(name, category, passed, detail="", skipped=False):
+    results.append(TestResult(name, category, passed, detail, skipped=skipped))
 
 def check(condition, name, category, detail=""):
     passed = bool(condition)
     record(name, category, passed, detail)
     return passed
+
+def skip(name, category, detail=""):
+    """Record a SKIPPED check. Preservation tests must never use this.
+
+    A skip is neither a pass nor a fail. The suite-level floor treats a
+    skipped required preservation test as a failure (condition D).
+    """
+    record(name, category, False, detail, skipped=True)
 
 # ---------------------------------------------------------------------------
 # Triad simulation helpers
@@ -301,17 +311,112 @@ PINNED_PRESERVED_ARTIFACTS = {
 
 
 def sha256_file(path):
-    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+    return hashlib.sha256(read_regular_file_bytes(path)).hexdigest()
+
+
+def _lstat(path):
+    """lstat without following symlinks. None if the path does not exist."""
+    try:
+        return pathlib.Path(path).lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+
+
+def is_regular_file(path):
+    """True only for a non-symlink regular file. Does not follow symlinks."""
+    st = _lstat(path)
+    return st is not None and statmod.S_ISREG(st.st_mode)
+
+
+def classify_entry(path):
+    """Return (kind, extra) using lstat only: file, dir, symlink, other, missing."""
+    path = pathlib.Path(path)
+    st = _lstat(path)
+    if st is None:
+        return "missing", None
+    if statmod.S_ISLNK(st.st_mode):
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = ""
+        return "symlink", target
+    if statmod.S_ISREG(st.st_mode):
+        return "file", None
+    if statmod.S_ISDIR(st.st_mode):
+        return "dir", None
+    return "other", st.st_mode
+
+
+def iter_tree_entries(root):
+    """Yield (path, relposix) for entries under root. Does not follow symlinks.
+
+    Directory symlinks are yielded as entries and are not descended into, so
+    a symlink pointing at a large tree cannot inflate a snapshot or copy.
+    """
+    root = pathlib.Path(root)
+    if _lstat(root) is None:
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, topdown=True):
+        dpath = pathlib.Path(dirpath)
+        # Walk already will not descend into symlink dirs when followlinks
+        # is False, but drop them from dirnames as well so we only yield
+        # them once (as entries) and never list their targets.
+        keep = []
+        for name in dirnames:
+            p = dpath / name
+            yield p, p.relative_to(root).as_posix()
+            if classify_entry(p)[0] == "dir":
+                keep.append(name)
+        dirnames[:] = keep
+        for name in filenames:
+            p = dpath / name
+            yield p, p.relative_to(root).as_posix()
+
+
+def read_regular_file_bytes(path):
+    """Read bytes from a regular file only; never follow a symlink."""
+    path = pathlib.Path(path)
+    if not is_regular_file(path):
+        raise OSError(f"not a regular file: {path}")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def snapshot_tree(root):
-    """relpath -> (sha256, bytes) for every regular file under root."""
+    """relpath -> metadata for every non-directory entry under root.
+
+    Regular files map to (sha256, byte_count). Symlinks (dangling, file, or
+    directory) and other special entries are recorded as (kind, extra)
+    without following the target. Directory containers themselves are
+    omitted; a directory symlink is recorded, not walked.
+    """
     root = pathlib.Path(root)
     snap = {}
-    for f in sorted(root.rglob("*")):
-        if f.is_file():
-            data = f.read_bytes()
-            snap[f.relative_to(root).as_posix()] = (hashlib.sha256(data).hexdigest(), len(data))
+    for p, rel in iter_tree_entries(root):
+        kind, extra = classify_entry(p)
+        if kind == "dir":
+            continue
+        if kind == "file":
+            data = read_regular_file_bytes(p)
+            snap[rel] = (hashlib.sha256(data).hexdigest(), len(data))
+        elif kind == "symlink":
+            snap[rel] = ("symlink", extra)
+        else:
+            snap[rel] = (kind, extra)
     return snap
 
 
@@ -319,19 +424,21 @@ def verify_preserved(root, expected):
     """Content-integrity check. Returns a list of problems (empty = intact).
 
     Detects: missing (deleted) artifacts, size changes, same-size content
-    mutation (sha256), and non-regular-file substitution.
+    mutation (sha256), and non-regular-file substitution including dangling
+    or directory symlinks (lstat; symlinks are never followed).
     """
     root = pathlib.Path(root)
     problems = []
     for rel, (digest, size) in sorted(expected.items()):
         path = root / rel
-        if not path.exists():
+        kind, _extra = classify_entry(path)
+        if kind == "missing":
             problems.append(f"missing: {rel}")
             continue
-        if not path.is_file() or path.is_symlink():
-            problems.append(f"not a regular file: {rel}")
+        if kind != "file":
+            problems.append(f"not a regular file: {rel} ({kind})")
             continue
-        data = path.read_bytes()
+        data = read_regular_file_bytes(path)
         if len(data) != size:
             problems.append(f"size changed: {rel} {len(data)} != {size}")
         if hashlib.sha256(data).hexdigest() != digest:
@@ -346,10 +453,35 @@ def diff_snapshots(before, after):
     return removed, added, changed
 
 
+def copy_tree_no_follow(src, dst, dirs_exist_ok=False):
+    """Copy a tree without following symlinks (avoids walking symlink targets).
+
+    Symlinks are recreated as symlinks; their targets are not copied.
+    """
+    src = pathlib.Path(src)
+    dst = pathlib.Path(dst)
+    if dst.exists() and not dirs_exist_ok:
+        raise FileExistsError(str(dst))
+    dst.mkdir(parents=True, exist_ok=True)
+    for p, rel in iter_tree_entries(src):
+        dest = dst / rel
+        kind, extra = classify_entry(p)
+        if kind == "dir":
+            dest.mkdir(parents=True, exist_ok=True)
+        elif kind == "file":
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, dest, follow_symlinks=False)
+        elif kind == "symlink":
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists() or dest.is_symlink():
+                dest.unlink()
+            os.symlink(extra, dest)
+
+
 def load_preservation_manifest():
-    if not PRESERVATION_MANIFEST_PATH.exists():
+    if not is_regular_file(PRESERVATION_MANIFEST_PATH):
         return None
-    return json.loads(PRESERVATION_MANIFEST_PATH.read_text(encoding="utf-8"))
+    return json.loads(read_regular_file_bytes(PRESERVATION_MANIFEST_PATH).decode("utf-8"))
 
 
 def test_positive_existing_receipts_intact():
@@ -381,10 +513,18 @@ def test_positive_existing_receipts_intact():
         problems = verify_preserved(PRESERVATION_ROOT, {rel: (digest, size)})
         check(not problems, f"Preserved artifact intact (exists, bytes, sha256): {rel}", cat,
               "; ".join(problems))
-        if path.exists():
-            data = path.read_bytes()
+        # Read markers only from regular, non-symlink files (condition B/C).
+        # A directory or symlink substitution must FAIL this check, not abort
+        # the runner with IsADirectoryError before reports are written.
+        if is_regular_file(path):
+            data = read_regular_file_bytes(path)
             check(SYNTHETIC_MARKER in data and b"\r\n" not in data,
                   f"Content integrity markers (synthetic label, LF-only): {rel}", cat)
+        else:
+            kind, _extra = classify_entry(path)
+            check(False,
+                  f"Content integrity markers (synthetic label, LF-only): {rel}", cat,
+                  f"not a regular file ({kind})")
 
     on_disk = set(snapshot_tree(PRESERVATION_ROOT)) if PRESERVATION_ROOT.exists() else set()
     check(on_disk == set(PINNED_PRESERVED_ARTIFACTS),
@@ -392,8 +532,16 @@ def test_positive_existing_receipts_intact():
           f"unexpected={sorted(on_disk - set(PINNED_PRESERVED_ARTIFACTS))} missing={sorted(set(PINNED_PRESERVED_ARTIFACTS) - on_disk)}")
 
     # Clean-checkout reproducibility: fixtures must be tracked, not local state.
+    # Fail loudly when .git or git is missing (condition D). Do not omit the
+    # check, including in CI, where a missing .git would otherwise shrink the
+    # suite below the floor without a recorded failure.
     git_dir = PROJECT_ROOT / ".git"
-    if git_dir.exists() and shutil.which("git"):
+    git_ok = git_dir.exists() and shutil.which("git")
+    if not git_ok:
+        check(False,
+              "Preserved fixtures are git-tracked (clean checkout reproduces them)", cat,
+              "FAIL: .git or git is missing; git-tracked check cannot be omitted")
+    else:
         import subprocess
         tracked = subprocess.run(
             ["git", "-C", str(PROJECT_ROOT), "ls-files", "--", str(PRESERVATION_ROOT.relative_to(PROJECT_ROOT).as_posix())],
@@ -409,7 +557,7 @@ def test_positive_existing_receipts_intact():
     source_before = snapshot_tree(PRESERVATION_ROOT)
     with tempfile.TemporaryDirectory(prefix="triad_preserve_") as tmpdir:
         ws = pathlib.Path(tmpdir)
-        shutil.copytree(PRESERVATION_ROOT, ws, dirs_exist_ok=True)
+        copy_tree_no_follow(PRESERVATION_ROOT, ws, dirs_exist_ok=True)
         before = snapshot_tree(ws)
         receipts_dir = ws / "receipts" / "neuro"
         memory_dir = ws / "memory" / "genesis-rag-growth"
@@ -452,7 +600,7 @@ def test_negative_preservation_detects_tampering():
     with tempfile.TemporaryDirectory(prefix="triad_tamper_") as tmpdir:
         def fresh(name):
             ws = pathlib.Path(tmpdir) / name
-            shutil.copytree(PRESERVATION_ROOT, ws)
+            copy_tree_no_follow(PRESERVATION_ROOT, ws)
             return ws
 
         ws = fresh("verdict_rewrite")
@@ -498,6 +646,78 @@ def test_negative_preservation_detects_tampering():
         removed, added, changed = diff_snapshots(before, snapshot_tree(ws))
         check(added == ["receipts/neuro/forged-receipt.txt"] and not removed and not changed,
               "Unexpected new file in receipt store detected by snapshot diff", cat, f"added: {added}")
+
+        def try_symlink(target, dest, label):
+            try:
+                os.symlink(target, dest)
+                return True, ""
+            except OSError as exc:
+                check(False, label, cat, f"symlink creation failed: {type(exc).__name__}: {exc}")
+                return False, str(exc)
+
+        # Dangling symlink must be recorded in the snapshot (not omitted because
+        # is_file() is false) and must not be followed.
+        ws = fresh("dangling_symlink")
+        before = snapshot_tree(ws)
+        dangling = ws / "receipts" / "neuro" / "forged-receipt.txt"
+        ok, _ = try_symlink("this-target-does-not-exist", dangling,
+                            "Dangling symlink in receipt store detected by snapshot (not followed)")
+        if ok:
+            after = snapshot_tree(ws)
+            removed, added, changed = diff_snapshots(before, after)
+            entry = after.get("receipts/neuro/forged-receipt.txt")
+            check(added == ["receipts/neuro/forged-receipt.txt"]
+                  and not removed and not changed
+                  and entry is not None and entry[0] == "symlink",
+                  "Dangling symlink in receipt store detected by snapshot (not followed)", cat,
+                  f"added={added} entry={entry}")
+
+        # Directory symlink: record it, do not walk or copy the target.
+        ws = fresh("dir_symlink")
+        target_dir = pathlib.Path(tmpdir) / "innocent_target"
+        target_dir.mkdir()
+        (target_dir / "should_not_be_walked.txt").write_bytes(b"secret")
+        before = snapshot_tree(ws)
+        dir_link = ws / "receipts" / "neuro" / "forged-store"
+        ok, _ = try_symlink(str(target_dir), dir_link,
+                            "Directory symlink recorded without following the target")
+        if ok:
+            after = snapshot_tree(ws)
+            removed, added, changed = diff_snapshots(before, after)
+            walked = [k for k in after if "should_not_be_walked" in k]
+            entry = after.get("receipts/neuro/forged-store")
+            check(added == ["receipts/neuro/forged-store"]
+                  and not removed and not walked
+                  and entry is not None and entry[0] == "symlink",
+                  "Directory symlink recorded without following the target", cat,
+                  f"added={added} walked={walked} entry={entry}")
+
+        # Replacing a pinned artifact with a dangling symlink is "not a regular
+        # file", not "missing" (lexists via lstat, not Path.exists()).
+        ws = fresh("replaced_by_dangling")
+        p = ws / memory
+        p.unlink()
+        ok, _ = try_symlink("missing-target", p,
+                            "Artifact replaced by dangling symlink detected")
+        if ok:
+            problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+            check(any("not a regular file" in x and memory in x for x in problems),
+                  "Artifact replaced by dangling symlink detected", cat,
+                  f"problems: {problems}")
+
+        # Symlink to an identical copy must not be accepted as the artifact.
+        ws = fresh("replaced_by_file_symlink")
+        p = ws / receipt
+        clone = pathlib.Path(tmpdir) / "identical_copy.txt"
+        clone.write_bytes(read_regular_file_bytes(p))
+        p.unlink()
+        ok, _ = try_symlink(str(clone), p,
+                            "Artifact replaced by symlink to identical copy detected")
+        if ok:
+            problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+            check(any("not a regular file" in x and receipt in x for x in problems),
+                  "Artifact replaced by symlink to identical copy detected", cat,
+                  f"problems: {problems}")
 
 def test_positive_nemotron_verdicts():
     """Verify NEMOTRON can issue PASS, FAIL, and QUARANTINE."""
@@ -698,28 +918,101 @@ def test_negative_role_impersonation():
 # Main runner
 # ---------------------------------------------------------------------------
 
-def run_all_tests():
-    """Run all test suites and return results."""
-    # Positive tests
-    test_positive_full_triad()
-    test_positive_existing_receipts_intact()
-    test_positive_nemotron_verdicts()
+# Floor for the suite (condition D). A code edit that skips the preservation
+# tests can still "pass" unless the runner refuses a shrunken result set.
+# Names below are the preservation checks that must run and must not be skipped.
+# New checks may be added; these names must keep appearing.
+MINIMUM_TEST_COUNT = 64
 
-    # Negative tests
-    test_negative_missing_mandate()
-    test_negative_missing_contribution_mode()
-    test_negative_missing_authority_limits()
-    test_negative_missing_receipt_destination()
-    test_negative_unauthorized_tool()
-    test_negative_altered_output()
-    test_negative_missing_evidence()
-    test_negative_role_impersonation()
-    test_negative_preservation_detects_tampering()
+REQUIRED_PRESERVATION_TEST_NAMES = frozenset([
+    "Preservation manifest present",
+    "Preservation manifest contract v2 (hash-based)",
+    "Manifest lists exactly the pinned artifacts (no silent deletion/addition)",
+    "Manifest hashes/sizes equal pinned values",
+    "Manifest declares exactly one memory artifact",
+    "Preserved artifact intact (exists, bytes, sha256): receipts/neuro/triad-smoke-01-hermes-strategy.txt",
+    "Content integrity markers (synthetic label, LF-only): receipts/neuro/triad-smoke-01-hermes-strategy.txt",
+    "Preserved artifact intact (exists, bytes, sha256): receipts/neuro/triad-smoke-02-nemoclaw-execution.txt",
+    "Content integrity markers (synthetic label, LF-only): receipts/neuro/triad-smoke-02-nemoclaw-execution.txt",
+    "Preserved artifact intact (exists, bytes, sha256): receipts/neuro/triad-smoke-03-nemotron-validation.txt",
+    "Content integrity markers (synthetic label, LF-only): receipts/neuro/triad-smoke-03-nemotron-validation.txt",
+    "Preserved artifact intact (exists, bytes, sha256): receipts/neuro/triad-smoke-04-combined-completion.txt",
+    "Content integrity markers (synthetic label, LF-only): receipts/neuro/triad-smoke-04-combined-completion.txt",
+    "Preserved artifact intact (exists, bytes, sha256): memory/genesis-rag-growth/triad-smoke-test-20260801.md",
+    "Content integrity markers (synthetic label, LF-only): memory/genesis-rag-growth/triad-smoke-test-20260801.md",
+    "Fixture tree has no unexpected or missing files",
+    "Preserved fixtures are git-tracked (clean checkout reproduces them)",
+    "Triad run inside preserved workspace: NEMOTRON PASS",
+    "Triad run deleted no preserved artifact",
+    "Triad run mutated no preserved artifact",
+    "Triad run added only its own artifact, receipt and memory entry",
+    "Preserved artifacts still match pinned sha256 after triad run",
+    "Tracked fixture sources unchanged by test run",
+    "Same-name, same-size verdict rewrite: filename check passes, hash check FAILS",
+    "Single-bit mutation detected by sha256 (size unchanged)",
+    "Deleted receipt detected",
+    "Truncated memory entry detected",
+    "Artifact replaced by directory detected",
+    "Unexpected new file in receipt store detected by snapshot diff",
+    "Dangling symlink in receipt store detected by snapshot (not followed)",
+    "Directory symlink recorded without following the target",
+    "Artifact replaced by dangling symlink detected",
+    "Artifact replaced by symlink to identical copy detected",
+])
+
+
+def apply_suite_gates():
+    """Fail the suite if it shrank or if a preservation check was skipped (D)."""
+    cat = "POSITIVE"
+    already = [r for r in results]
+    names = {r.name for r in already}
+    skipped = sorted(r.name for r in already if r.skipped and r.name in REQUIRED_PRESERVATION_TEST_NAMES)
+    missing = sorted(REQUIRED_PRESERVATION_TEST_NAMES - names)
+    ran = len(already)
+    check(ran >= MINIMUM_TEST_COUNT,
+          f"Suite ran at least {MINIMUM_TEST_COUNT} tests", cat,
+          f"ran={ran} floor={MINIMUM_TEST_COUNT}")
+    check(not missing,
+          "All required preservation tests ran (none omitted)", cat,
+          f"missing={missing}")
+    check(not skipped,
+          "No required preservation test was skipped", cat,
+          f"skipped={skipped}")
+
+
+def run_all_tests():
+    """Run all test suites and return results.
+
+    Each suite is isolated so a corrupted fixture that raises does not
+    prevent later suites (or the report) from running. The exception is
+    recorded as a FAIL.
+    """
+    suites = [
+        test_positive_full_triad,
+        test_positive_existing_receipts_intact,
+        test_positive_nemotron_verdicts,
+        test_negative_missing_mandate,
+        test_negative_missing_contribution_mode,
+        test_negative_missing_authority_limits,
+        test_negative_missing_receipt_destination,
+        test_negative_unauthorized_tool,
+        test_negative_altered_output,
+        test_negative_missing_evidence,
+        test_negative_role_impersonation,
+        test_negative_preservation_detects_tampering,
+    ]
+    for fn in suites:
+        try:
+            fn()
+        except Exception as exc:
+            record(f"Harness error in {fn.__name__}", "NEGATIVE", False,
+                   f"{type(exc).__name__}: {exc}")
 
 def print_ascii_report():
     """Print human-readable ASCII report."""
-    passed = sum(1 for r in results if r.passed)
-    failed = sum(1 for r in results if not r.passed)
+    passed = sum(1 for r in results if r.passed and not r.skipped)
+    skipped = sum(1 for r in results if r.skipped)
+    failed = sum(1 for r in results if not r.passed and not r.skipped)
     total = len(results)
 
     lines = []
@@ -730,6 +1023,7 @@ def print_ascii_report():
     lines.append(f"| Total tests: {total:<44} |")
     lines.append(f"| Passed:      {passed:<44} |")
     lines.append(f"| Failed:      {failed:<44} |")
+    lines.append(f"| Skipped:     {skipped:<44} |")
     lines.append("+" + "-" * 58 + "+")
     lines.append("")
 
@@ -738,11 +1032,16 @@ def print_ascii_report():
         cat_results = [r for r in results if r.category == category]
         if not cat_results:
             continue
-        cat_passed = sum(1 for r in cat_results if r.passed)
+        cat_passed = sum(1 for r in cat_results if r.passed and not r.skipped)
         cat_total = len(cat_results)
         lines.append(f"--- {category} ({cat_passed}/{cat_total} passed) ---")
         for r in cat_results:
-            mark = "[PASS]" if r.passed else "[FAIL]"
+            if r.skipped:
+                mark = "[SKIP]"
+            elif r.passed:
+                mark = "[PASS]"
+            else:
+                mark = "[FAIL]"
             line = f"  {mark} {r.name}"
             if r.detail:
                 line += f"  -- {r.detail}"
@@ -750,7 +1049,7 @@ def print_ascii_report():
         lines.append("")
 
     lines.append("+" + "-" * 58 + "+")
-    if failed == 0:
+    if failed == 0 and skipped == 0:
         lines.append("| VERDICT: ALL TESTS PASSED                                 |")
     else:
         lines.append(f"| VERDICT: {failed} TEST(S) FAILED                                  |")
@@ -765,8 +1064,9 @@ def print_ascii_report():
 
 def write_json_report():
     """Write machine-readable JSON report."""
-    passed = sum(1 for r in results if r.passed)
-    failed = sum(1 for r in results if not r.passed)
+    passed = sum(1 for r in results if r.passed and not r.skipped)
+    skipped = sum(1 for r in results if r.skipped)
+    failed = sum(1 for r in results if not r.passed and not r.skipped)
     total = len(results)
 
     report = {
@@ -775,12 +1075,14 @@ def write_json_report():
         "total": total,
         "passed": passed,
         "failed": failed,
-        "verdict": "PASS" if failed == 0 else "FAIL",
+        "skipped": skipped,
+        "verdict": "PASS" if failed == 0 and skipped == 0 else "FAIL",
         "tests": [
             {
                 "name": r.name,
                 "category": r.category,
                 "passed": r.passed,
+                "skipped": r.skipped,
                 "detail": r.detail,
                 "timestamp": r.timestamp,
             }
@@ -798,43 +1100,53 @@ def write_ascii_report_file():
     REPORT_ASCII_PATH.write_text(report, encoding="utf-8")
     return REPORT_ASCII_PATH
 
-def main():
-    output_json = "--json" in sys.argv
-    quiet = "--quiet" in sys.argv
-
-    run_all_tests()
-
-    if output_json:
-        report = {
-            "test_suite": "agentropolis-operational-triad-regression",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "total": len(results),
-            "passed": sum(1 for r in results if r.passed),
-            "failed": sum(1 for r in results if not r.passed),
-            "verdict": "PASS" if all(r.passed for r in results) else "FAIL",
-            "tests": [
-                {
-                    "name": r.name,
-                    "category": r.category,
-                    "passed": r.passed,
-                    "detail": r.detail,
-                }
-                for r in results
-            ],
-        }
-        print(json.dumps(report, indent=2))
-    else:
-        print(print_ascii_report())
-
-    # Always write report files
+def _write_reports(output_json, quiet):
+    """Write JSON and ASCII reports. Best-effort; never used to hide a failure."""
     json_path = write_json_report()
     ascii_path = write_ascii_report_file()
+    if output_json:
+        print(json_path.read_text(encoding="utf-8"))
+    else:
+        print(print_ascii_report())
     if not quiet:
         print(f"\nJSON report:  {json_path}")
         print(f"ASCII report: {ascii_path}")
+    return json_path, ascii_path
 
-    failed = sum(1 for r in results if not r.passed)
-    return 0 if failed == 0 else 1
+
+def main():
+    output_json = "--json" in sys.argv
+    quiet = "--quiet" in sys.argv
+    exit_code = 0
+
+    # Condition B: always write the triad report, even if a corrupted fixture
+    # raises before the suite finishes. Reports written in `finally` so an
+    # abort cannot leave stale artifacts.
+    try:
+        run_all_tests()
+        apply_suite_gates()
+    except Exception as exc:
+        record("Harness aborted before completing the suite", "NEGATIVE", False,
+               f"{type(exc).__name__}: {exc}")
+        try:
+            apply_suite_gates()
+        except Exception as gate_exc:
+            record("Suite gates could not run", "NEGATIVE", False,
+                   f"{type(gate_exc).__name__}: {gate_exc}")
+        exit_code = 2
+    finally:
+        try:
+            _write_reports(output_json, quiet)
+        except Exception as report_exc:
+            # Last-resort stderr: reports themselves failed.
+            print(f"ERROR: failed to write triad reports: {type(report_exc).__name__}: {report_exc}",
+                  file=sys.stderr)
+            exit_code = exit_code or 2
+
+    failed = sum(1 for r in results if not r.passed or r.skipped)
+    if failed:
+        return 1 if exit_code == 0 else exit_code
+    return exit_code
 
 if __name__ == "__main__":
     sys.exit(main())
