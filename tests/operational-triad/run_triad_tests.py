@@ -23,6 +23,7 @@ import json
 import os
 import pathlib
 import shutil
+import stat as statmod
 import sys
 import tempfile
 import time
@@ -45,22 +46,31 @@ REPORT_ASCII_PATH = SCRIPT_DIR / "test_report.txt"
 # ---------------------------------------------------------------------------
 
 class TestResult:
-    def __init__(self, name, category, passed, detail=""):
+    def __init__(self, name, category, passed, detail="", skipped=False):
         self.name = name
         self.category = category
         self.passed = passed
         self.detail = detail
+        self.skipped = skipped
         self.timestamp = datetime.now(timezone.utc).isoformat()
 
 results: list[TestResult] = []
 
-def record(name, category, passed, detail=""):
-    results.append(TestResult(name, category, passed, detail))
+def record(name, category, passed, detail="", skipped=False):
+    results.append(TestResult(name, category, passed, detail, skipped=skipped))
 
 def check(condition, name, category, detail=""):
     passed = bool(condition)
     record(name, category, passed, detail)
     return passed
+
+def skip(name, category, detail=""):
+    """Record a SKIPPED check. Preservation tests must never use this.
+
+    A skip is neither a pass nor a fail. The suite-level floor treats a
+    skipped required preservation test as a failure (condition D).
+    """
+    record(name, category, False, detail, skipped=True)
 
 # ---------------------------------------------------------------------------
 # Triad simulation helpers
@@ -279,25 +289,1177 @@ def test_positive_full_triad():
         check(packet["approval_thresholds"] == "human_pre_approved",
               "Human authority retained (approval required)", cat)
 
-def test_positive_existing_receipts_intact():
-    """Verify the original smoke test receipts are preserved."""
-    cat = "POSITIVE"
-    receipts_dir = PROJECT_ROOT / "receipts" / "neuro"
-    expected_files = [
-        "triad-smoke-01-hermes-strategy.txt",
-        "triad-smoke-02-nemoclaw-execution.txt",
-        "triad-smoke-03-nemotron-validation.txt",
-        "triad-smoke-04-combined-completion.txt",
-    ]
-    for f in expected_files:
-        path = receipts_dir / f
-        check(path.exists(),
-              f"Existing receipt preserved: {f}", cat,
-              f"path: {path}")
+# ---------------------------------------------------------------------------
+# Preservation contract (content integrity, not filenames)
+# ---------------------------------------------------------------------------
 
-    # Memory entry preserved
-    memory_path = PROJECT_ROOT / "memory" / "genesis-rag-growth" / "triad-smoke-test-20260801.md"
-    check(memory_path.exists(), "Existing memory entry preserved", cat)
+PRESERVATION_MANIFEST_PATH = FIXTURES_DIR / "preservation_manifest.json"
+PRESERVATION_ROOT = FIXTURES_DIR / "preservation"
+PRESERVATION_CONTRACT = "agentropolis.operational-triad.preservation.v2"
+SYNTHETIC_MARKER = b"SYNTHETIC REGRESSION FIXTURE"
+
+# Pinned independently of the manifest: weakening the contract requires
+# editing BOTH this table and the manifest, and is visible in review.
+# path -> (sha256, byte_count)
+PINNED_PRESERVED_ARTIFACTS = {
+    "receipts/neuro/triad-smoke-01-hermes-strategy.txt": ("72c8967c05a9e8cf11d6fb691ae6ad7c71aade4cba521bf982714de2f5213eb8", 399),
+    "receipts/neuro/triad-smoke-02-nemoclaw-execution.txt": ("a211c57d5fce77ebf7f2b0b19ebdc4efc9e2aaa14a4dc9faadd8067f543fa3d7", 351),
+    "receipts/neuro/triad-smoke-03-nemotron-validation.txt": ("11ea3da818adebec2f0083b87253d21c6cde44fa1128b20c62c92868602cd870", 309),
+    "receipts/neuro/triad-smoke-04-combined-completion.txt": ("6e08045a6e4b9a0af2a63a4d8648be938af5e168cfe9f0b4c57336a77e1db2ba", 283),
+    "memory/genesis-rag-growth/triad-smoke-test-20260801.md": ("bbec59ffed8f62ec2a17903d0885041728710758eb2d218d05617a6f9c422d73", 263),
+}
+
+
+def sha256_file(path):
+    return hashlib.sha256(read_regular_file_bytes(path)).hexdigest()
+
+
+def _lstat(path):
+    """lstat without following symlinks. None if the path does not exist."""
+    try:
+        return pathlib.Path(path).lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+
+
+# Windows junctions, volume mount points and other reparse points are
+# directories (or files) carrying this attribute. CPython sets S_IFLNK on
+# lstat only for IO_REPARSE_TAG_SYMLINK (bpo-37834), so a junction is still
+# S_ISDIR and ntpath.islink() is False for it. os.walk therefore descends
+# into a junction, and every read below it lands outside the fixture tree.
+# classify_entry is the single place that interprets this attribute; every
+# walk, snapshot, verify and copy path goes through it. Harmless on POSIX,
+# where st_file_attributes is absent.
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def is_regular_file(path):
+    """True only for a non-symlink, non-reparse-point regular file."""
+    return classify_entry(path)[0] == "file"
+
+
+def is_regular_dir(path):
+    """True only for a real directory. Does not follow symlinks, junctions
+    or any other reparse point."""
+    return classify_entry(path)[0] == "dir"
+
+
+def classify_entry(path):
+    """Return (kind, extra) using lstat only.
+
+    kind is one of: file, dir, symlink, reparse, other, missing.
+    "reparse" is any entry with FILE_ATTRIBUTE_REPARSE_POINT (0x400) that is
+    not already reported as a symlink: junctions, mount points, and other
+    reparse tags. It is never classified as file or dir, so no caller can
+    walk into it, read through it, or copy through it.
+    """
+    path = pathlib.Path(path)
+    st = _lstat(path)
+    if st is None:
+        return "missing", None
+    if statmod.S_ISLNK(st.st_mode):
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = ""
+        return "symlink", target
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return "reparse", (attrs, getattr(st, "st_reparse_tag", None))
+    if statmod.S_ISREG(st.st_mode):
+        return "file", None
+    if statmod.S_ISDIR(st.st_mode):
+        return "dir", None
+    return "other", st.st_mode
+
+
+def _describe_reparse(extra):
+    attrs, tag = extra
+    tag_txt = f"0x{tag:08x}" if isinstance(tag, int) else "unknown"
+    return f"attrs=0x{attrs:x} tag={tag_txt}"
+
+
+def fixture_root_problems(root, label="preservation fixture root"):
+    """Return problems if root is not a regular directory.
+
+    os.walk(..., followlinks=False) still follows a symlink or junction
+    when that path is the walk root, so callers must lstat the root
+    before walking or reading children through it.
+    """
+    root = pathlib.Path(root)
+    kind, extra = classify_entry(root)
+    if kind == "missing":
+        return [f"missing {label}"]
+    if kind == "symlink":
+        return [f"{label} is a symlink (target={extra!r}); refusing to follow"]
+    if kind == "reparse":
+        return [f"{label} is a reparse point or junction ({_describe_reparse(extra)}); "
+                "refusing to follow"]
+    if kind != "dir":
+        return [f"{label} is not a directory ({kind})"]
+    return []
+
+
+def path_chain_problems(root, rel):
+    """Problems for every directory component between root and root/rel.
+
+    The final component is NOT checked here (callers classify it). Without
+    this, an intermediate symlink, junction or reparse point (for example
+    receipts/neuro replaced by a link to an identical outside tree) would be
+    read through by a plain root/rel path join.
+    """
+    parts = pathlib.PurePosixPath(rel).parts
+    problems = []
+    cur = pathlib.Path(root)
+    for part in parts[:-1]:
+        cur = cur / part
+        kind, extra = classify_entry(cur)
+        if kind == "dir":
+            continue
+        if kind == "reparse":
+            detail = _describe_reparse(extra)
+        else:
+            detail = kind
+        problems.append(
+            f"intermediate component is not a regular directory: "
+            f"{cur.relative_to(root).as_posix()} ({detail}); refusing to read through it")
+        break
+    return problems
+
+
+def fixture_tree_problems(root):
+    """Root problems plus every non-file, non-directory entry below root.
+
+    Symlinks, junctions and other reparse points below the root are listed
+    and never descended into.
+    """
+    problems = list(fixture_root_problems(root))
+    if problems:
+        return problems
+    for p, rel in iter_tree_entries(root):
+        kind, extra = classify_entry(p)
+        if kind in ("file", "dir"):
+            continue
+        detail = _describe_reparse(extra) if kind == "reparse" else kind
+        problems.append(f"{rel}: {detail}")
+    return problems
+
+
+def ancestor_chain_problems(leaf, stop, label="preservation fixture ancestor"):
+    """lstat each directory from stop down to leaf (inclusive).
+
+    A symlink or reparse point on this path would make reads of leaf land
+    outside the intended tree (condition H). Does not follow any component.
+    """
+    leaf = pathlib.Path(leaf)
+    stop = pathlib.Path(stop)
+    try:
+        rel = leaf.relative_to(stop)
+    except ValueError:
+        return [f"{label} {leaf} is not under {stop}"]
+    problems = []
+    chain = [stop]
+    cur = stop
+    for part in rel.parts:
+        cur = cur / part
+        chain.append(cur)
+    for p in chain:
+        kind, extra = classify_entry(p)
+        if kind == "dir":
+            continue
+        if kind == "reparse":
+            detail = _describe_reparse(extra)
+        elif kind == "symlink":
+            detail = f"symlink (target={extra!r})"
+        else:
+            detail = kind
+        try:
+            shown = p.relative_to(stop).as_posix() or "."
+        except ValueError:
+            shown = str(p)
+        problems.append(
+            f"{label} is not a regular directory: {shown} ({detail}); "
+            "refusing to follow")
+        break
+    return problems
+
+
+def checkout_is_safe_to_copy():
+    """False if the checkout root, anything below it, or any ancestor of it
+    is a symlink, junction or other non-regular entry."""
+    return not (
+        fixture_tree_problems(PRESERVATION_ROOT)
+        or ancestor_chain_problems(PRESERVATION_ROOT, PROJECT_ROOT)
+    )
+
+
+def copy_tree_for_simulation(src, dst, dirs_exist_ok=False):
+    """Copy only a fully regular tree. Refuse if the source has any symlink,
+    junction or other non-regular entry (condition G)."""
+    problems = fixture_tree_problems(src)
+    if problems:
+        raise OSError(
+            "refusing to copy a tree with non-regular entries: "
+            + "; ".join(problems))
+    return copy_tree_no_follow(src, dst, dirs_exist_ok=dirs_exist_ok)
+
+
+def iter_tree_entries(root):
+    """Yield (path, relposix) for entries under root. Does not follow symlinks.
+
+    A symlink, junction, or other non-regular-directory root is not walked
+    at all (os.walk would otherwise follow it even with followlinks=False).
+    Directory symlinks under a regular root are yielded as entries and are
+    not descended into, so a symlink pointing at a large tree cannot inflate
+    a snapshot or copy.
+    """
+    root = pathlib.Path(root)
+    # followlinks=False does not protect a symlink/junction supplied as
+    # the walk root; refuse to descend into a non-regular directory.
+    if not is_regular_dir(root):
+        return
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, topdown=True):
+        dpath = pathlib.Path(dirpath)
+        # Walk already will not descend into symlink dirs when followlinks
+        # is False, but drop them from dirnames as well so we only yield
+        # them once (as entries) and never list their targets.
+        # A junction or other reparse point is reported by os.walk as a
+        # plain directory (islink() is False for it), so prune by
+        # classify_entry, which reads st_file_attributes & 0x400.
+        keep = []
+        for name in dirnames:
+            p = dpath / name
+            yield p, p.relative_to(root).as_posix()
+            if classify_entry(p)[0] == "dir":
+                keep.append(name)
+        dirnames[:] = keep
+        for name in filenames:
+            p = dpath / name
+            yield p, p.relative_to(root).as_posix()
+
+
+def read_regular_file_bytes(path):
+    """Read bytes from a regular file only; never follow a symlink."""
+    path = pathlib.Path(path)
+    if not is_regular_file(path):
+        raise OSError(f"not a regular file: {path}")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    try:
+        chunks = []
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def snapshot_tree(root):
+    """relpath -> metadata for every non-directory entry under root.
+
+    Regular files map to (sha256, byte_count). Symlinks (dangling, file, or
+    directory) and other special entries are recorded as (kind, extra)
+    without following the target. Directory containers themselves are
+    omitted; a directory symlink is recorded, not walked.
+    """
+    root = pathlib.Path(root)
+    snap = {}
+    for p, rel in iter_tree_entries(root):
+        kind, extra = classify_entry(p)
+        if kind == "dir":
+            continue
+        if kind == "file":
+            data = read_regular_file_bytes(p)
+            snap[rel] = (hashlib.sha256(data).hexdigest(), len(data))
+        elif kind == "symlink":
+            snap[rel] = ("symlink", extra)
+        else:
+            # reparse points and other special entries are recorded by
+            # kind only; they are never opened or read through.
+            snap[rel] = (kind, extra)
+    return snap
+
+
+def verify_preserved(root, expected):
+    """Content-integrity check. Returns a list of problems (empty = intact).
+
+    Detects: missing (deleted) artifacts, size changes, same-size content
+    mutation (sha256), and non-regular-file substitution including dangling
+    or directory symlinks, junctions and other reparse points (lstat; none
+    is followed, at the root, at an intermediate directory, or as the file).
+    """
+    root = pathlib.Path(root)
+    problems = list(fixture_root_problems(root))
+    if problems:
+        # Do not read children through a symlink/junction root; those
+        # leaf hashes can match even though the root was replaced.
+        return problems
+    for rel, (digest, size) in sorted(expected.items()):
+        path = root / rel
+        chain = path_chain_problems(root, rel)
+        if chain:
+            problems.extend(f"{rel}: {c}" for c in chain)
+            continue
+        kind, _extra = classify_entry(path)
+        if kind == "missing":
+            problems.append(f"missing: {rel}")
+            continue
+        if kind != "file":
+            problems.append(f"not a regular file: {rel} ({kind})")
+            continue
+        data = read_regular_file_bytes(path)
+        if len(data) != size:
+            problems.append(f"size changed: {rel} {len(data)} != {size}")
+        if hashlib.sha256(data).hexdigest() != digest:
+            problems.append(f"content mutated (sha256): {rel}")
+    return problems
+
+
+def diff_snapshots(before, after):
+    removed = sorted(set(before) - set(after))
+    added = sorted(set(after) - set(before))
+    changed = sorted(k for k in set(before) & set(after) if before[k] != after[k])
+    return removed, added, changed
+
+
+def copy_tree_no_follow(src, dst, dirs_exist_ok=False):
+    """Copy a tree without following symlinks (avoids walking symlink targets).
+
+    Only regular directories and regular files are copied. Symlinks,
+    junctions and other reparse points are never recreated and never
+    copied through: they are omitted, so the copy's snapshot differs
+    from a dirty source and the tree checks fail. Callers that must not
+    even start a copy of a dirty tree should use copy_tree_for_simulation.
+    """
+    src = pathlib.Path(src)
+    dst = pathlib.Path(dst)
+    if not is_regular_dir(src):
+        raise OSError(f"not a regular directory: {src}")
+    if dst.exists() and not dirs_exist_ok:
+        raise FileExistsError(str(dst))
+    dst.mkdir(parents=True, exist_ok=True)
+    for p, rel in iter_tree_entries(src):
+        dest = dst / rel
+        kind, extra = classify_entry(p)
+        if kind == "dir":
+            dest.mkdir(parents=True, exist_ok=True)
+        elif kind == "file":
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, dest, follow_symlinks=False)
+        # symlink, reparse, other: omit. Never recreate, never read through.
+
+
+def load_preservation_manifest():
+    if not is_regular_file(PRESERVATION_MANIFEST_PATH):
+        return None
+    return json.loads(read_regular_file_bytes(PRESERVATION_MANIFEST_PATH).decode("utf-8"))
+
+
+def test_positive_existing_receipts_intact():
+    """Preserved receipts + memory are intact BY CONTENT, in a clean checkout,
+    and survive a full triad run without mutation or deletion."""
+    cat = "POSITIVE"
+    manifest = load_preservation_manifest()
+    if not check(manifest is not None, "Preservation manifest present", cat,
+                 f"path: {PRESERVATION_MANIFEST_PATH}"):
+        for rel in PINNED_PRESERVED_ARTIFACTS:
+            check(False, f"Preserved artifact intact: {rel}", cat, "manifest missing")
+        return
+    check(manifest.get("contract") == PRESERVATION_CONTRACT,
+          "Preservation manifest contract v2 (hash-based)", cat,
+          f"contract: {manifest.get('contract')}")
+
+    listed = {a["path"]: (a.get("sha256"), a.get("bytes")) for a in manifest.get("artifacts", [])}
+    check(set(listed) == set(PINNED_PRESERVED_ARTIFACTS),
+          "Manifest lists exactly the pinned artifacts (no silent deletion/addition)", cat,
+          f"missing={sorted(set(PINNED_PRESERVED_ARTIFACTS) - set(listed))} extra={sorted(set(listed) - set(PINNED_PRESERVED_ARTIFACTS))}")
+    check(all(listed.get(k) == v for k, v in PINNED_PRESERVED_ARTIFACTS.items()),
+          "Manifest hashes/sizes equal pinned values", cat)
+    check(sum(1 for a in manifest.get("artifacts", []) if a.get("role") == "memory") == 1,
+          "Manifest declares exactly one memory artifact", cat)
+
+    # The fixture root itself must be a regular directory. A symlink or
+    # junction here would be followed by os.walk and by child path reads,
+    # so leaf sha256 checks cannot be trusted until the root is verified.
+    root_problems = fixture_root_problems(PRESERVATION_ROOT)
+    check(not root_problems,
+          "Preservation fixture root is a regular directory (not a symlink or junction)",
+          cat, "; ".join(root_problems))
+    # Condition H: a symlink or reparse point ABOVE the fixture root
+    # (for example tests/operational-triad/fixtures) would also make every
+    # child read land in an outside tree. Check each ancestor.
+    ancestor_problems = ancestor_chain_problems(PRESERVATION_ROOT, PROJECT_ROOT)
+    check(not ancestor_problems,
+          "Ancestors from the repo root down to the preservation fixture root are regular directories",
+          cat, "; ".join(ancestor_problems))
+
+    # Existence + size + sha256 + content markers of the tracked fixtures.
+    for rel, (digest, size) in PINNED_PRESERVED_ARTIFACTS.items():
+        path = PRESERVATION_ROOT / rel
+        problems = verify_preserved(PRESERVATION_ROOT, {rel: (digest, size)})
+        check(not problems, f"Preserved artifact intact (exists, bytes, sha256): {rel}", cat,
+              "; ".join(problems))
+        # Read markers only from regular, non-symlink files (condition B/C).
+        # A directory or symlink substitution must FAIL this check, not abort
+        # the runner with IsADirectoryError before reports are written.
+        if root_problems:
+            check(False,
+                  f"Content integrity markers (synthetic label, LF-only): {rel}", cat,
+                  "fixture root is not a regular directory")
+        elif ancestor_problems:
+            check(False,
+                  f"Content integrity markers (synthetic label, LF-only): {rel}", cat,
+                  "; ".join(ancestor_problems))
+        elif path_chain_problems(PRESERVATION_ROOT, rel):
+            check(False,
+                  f"Content integrity markers (synthetic label, LF-only): {rel}", cat,
+                  "; ".join(path_chain_problems(PRESERVATION_ROOT, rel)))
+        elif is_regular_file(path):
+            data = read_regular_file_bytes(path)
+            check(SYNTHETIC_MARKER in data and b"\r\n" not in data,
+                  f"Content integrity markers (synthetic label, LF-only): {rel}", cat)
+        else:
+            kind, _extra = classify_entry(path)
+            check(False,
+                  f"Content integrity markers (synthetic label, LF-only): {rel}", cat,
+                  f"not a regular file ({kind})")
+
+    tree_problems = fixture_tree_problems(PRESERVATION_ROOT)
+    check(not tree_problems,
+          "Fixture tree has no symlink, junction or reparse-point entries below the root",
+          cat, "; ".join(tree_problems))
+
+    on_disk = set(snapshot_tree(PRESERVATION_ROOT)) if PRESERVATION_ROOT.exists() else set()
+    check(on_disk == set(PINNED_PRESERVED_ARTIFACTS),
+          "Fixture tree has no unexpected or missing files", cat,
+          f"unexpected={sorted(on_disk - set(PINNED_PRESERVED_ARTIFACTS))} missing={sorted(set(PINNED_PRESERVED_ARTIFACTS) - on_disk)}")
+
+    # Clean-checkout reproducibility: fixtures must be tracked, not local state.
+    # Fail loudly when .git or git is missing (condition D). Do not omit the
+    # check, including in CI, where a missing .git would otherwise shrink the
+    # suite below the floor without a recorded failure.
+    git_dir = PROJECT_ROOT / ".git"
+    git_ok = git_dir.exists() and shutil.which("git")
+    if not git_ok:
+        check(False,
+              "Preserved fixtures are git-tracked (clean checkout reproduces them)", cat,
+              "FAIL: .git or git is missing; git-tracked check cannot be omitted")
+    else:
+        import subprocess
+        tracked = subprocess.run(
+            ["git", "-C", str(PROJECT_ROOT), "ls-files", "--", str(PRESERVATION_ROOT.relative_to(PROJECT_ROOT).as_posix())],
+            capture_output=True, text=True)
+        tracked_set = {pathlib.PurePosixPath(l).relative_to(PRESERVATION_ROOT.relative_to(PROJECT_ROOT).as_posix()).as_posix()
+                       for l in tracked.stdout.splitlines() if l.strip()}
+        check(tracked.returncode == 0 and set(PINNED_PRESERVED_ARTIFACTS) <= tracked_set,
+              "Preserved fixtures are git-tracked (clean checkout reproduces them)", cat,
+              f"untracked={sorted(set(PINNED_PRESERVED_ARTIFACTS) - tracked_set)}")
+
+    # Preservation across a full triad run in an isolated workspace that
+    # already holds the historical receipts + memory entry.
+    # Refuse to build the simulation copy when the checkout root, any
+    # entry below it, or any ancestor of it is not a regular directory
+    # (conditions G and H). copy_tree_for_simulation also refuses a
+    # dirty source, and copy_tree_no_follow never recreates symlinks.
+    source_before = snapshot_tree(PRESERVATION_ROOT)
+    tree_problems_for_copy = fixture_tree_problems(PRESERVATION_ROOT)
+    unsafe_source = bool(root_problems or ancestor_problems or tree_problems_for_copy)
+    if unsafe_source:
+        reason = "; ".join(root_problems or ancestor_problems or tree_problems_for_copy)
+        for name in (
+            "Triad run inside preserved workspace: NEMOTRON PASS",
+            "Triad run deleted no preserved artifact",
+            "Triad run mutated no preserved artifact",
+            "Triad run added only its own artifact, receipt and memory entry",
+            "Preserved artifacts still match pinned sha256 after triad run",
+        ):
+            check(False, name, cat,
+                  "cannot simulate; source tree is not safe to copy: " + reason)
+    else:
+        with tempfile.TemporaryDirectory(prefix="triad_preserve_") as tmpdir:
+            ws = pathlib.Path(tmpdir)
+            copy_tree_for_simulation(PRESERVATION_ROOT, ws, dirs_exist_ok=True)
+            before = snapshot_tree(ws)
+            receipts_dir = ws / "receipts" / "neuro"
+            memory_dir = ws / "memory" / "genesis-rag-growth"
+            packet = hermes_strategy("create triad-smoke-test.txt",
+                                     receipt_destination=str(receipts_dir),
+                                     memory_target=str(memory_dir))
+            out_dir = ws / "out"
+            out_dir.mkdir()
+            expected_content = "AGENTROPOLIS TRIAD ONLINE\n"
+            evidence = nemoclaw_execute(packet, out_dir, expected_content)
+            validation = nemotron_validate(evidence, expected_content, 26, out_dir, "triad-smoke-test.txt")
+            if not is_regular_dir(receipts_dir) or not is_regular_dir(memory_dir):
+                raise OSError("refusing to write through a non-regular receipts or memory directory")
+            new_receipt = receipts_dir / "triad-regression-run.txt"
+            new_receipt.write_bytes(
+                f"verdict: {validation['verdict']}\nsha256: {evidence['sha256']}\n".encode("utf-8"))
+            new_memory = memory_dir / "triad-regression-run.md"
+            new_memory.write_bytes(b"- source: nemotron-validator\n- verified: true\n")
+            after = snapshot_tree(ws)
+
+            removed, added, changed = diff_snapshots(before, after)
+            check(validation["verdict"] == "PASS", "Triad run inside preserved workspace: NEMOTRON PASS", cat)
+            check(not removed, "Triad run deleted no preserved artifact", cat, f"removed: {removed}")
+            check(not changed, "Triad run mutated no preserved artifact", cat, f"changed: {changed}")
+            check(set(added) == {"out/triad-smoke-test.txt",
+                                 "receipts/neuro/triad-regression-run.txt",
+                                 "memory/genesis-rag-growth/triad-regression-run.md"},
+                  "Triad run added only its own artifact, receipt and memory entry", cat,
+                  f"added: {added}")
+            check(not verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS),
+                  "Preserved artifacts still match pinned sha256 after triad run", cat)
+    check(snapshot_tree(PRESERVATION_ROOT) == source_before,
+          "Tracked fixture sources unchanged by test run", cat)
+
+
+def test_negative_preservation_detects_tampering():
+    """The preservation check must FAIL on mutation, deletion and substitution,
+    including cases a filename-only check would wrongly pass."""
+    cat = "NEGATIVE"
+    receipt = "receipts/neuro/triad-smoke-03-nemotron-validation.txt"
+    memory = "memory/genesis-rag-growth/triad-smoke-test-20260801.md"
+    # Do not follow a substituted source root, a dirty tree, or a
+    # non-regular ancestor just to build tamper copies (condition G, H).
+    source_root_problems = fixture_root_problems(PRESERVATION_ROOT)
+    source_tree_problems = fixture_tree_problems(PRESERVATION_ROOT)
+    source_ancestor_problems = ancestor_chain_problems(PRESERVATION_ROOT, PROJECT_ROOT)
+    if source_root_problems or source_tree_problems or source_ancestor_problems:
+        reason = "; ".join(
+            source_root_problems or source_tree_problems or source_ancestor_problems)
+        if source_root_problems:
+            check(True,
+                  "Fixture root replaced by symlink to identical tree detected", cat,
+                  "; ".join(source_root_problems))
+        else:
+            check(False,
+                  "Fixture root replaced by symlink to identical tree detected", cat,
+                  "cannot copy; source tree is not safe: " + reason)
+        for name in (
+            "Same-name, same-size verdict rewrite: filename check passes, hash check FAILS",
+            "Single-bit mutation detected by sha256 (size unchanged)",
+            "Deleted receipt detected",
+            "Truncated memory entry detected",
+            "Artifact replaced by directory detected",
+            "Unexpected new file in receipt store detected by snapshot diff",
+            "Dangling symlink in receipt store detected by snapshot (not followed)",
+            "Directory symlink recorded without following the target",
+            "Artifact replaced by dangling symlink detected",
+            "Artifact replaced by symlink to identical copy detected",
+        ):
+            check(False, name, cat,
+                  "cannot copy; source tree is not safe: " + reason)
+        return
+    with tempfile.TemporaryDirectory(prefix="triad_tamper_") as tmpdir:
+        def fresh(name):
+            ws = pathlib.Path(tmpdir) / name
+            copy_tree_for_simulation(PRESERVATION_ROOT, ws)
+            return ws
+
+        ws = fresh("verdict_rewrite")
+        p = ws / receipt
+        p.write_bytes(p.read_bytes().replace(b"verdict: PASS", b"verdict: FAIL"))
+        filename_only_passes = all((ws / r).exists() for r in PINNED_PRESERVED_ARTIFACTS)
+        problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+        check(filename_only_passes and any("content mutated" in x for x in problems),
+              "Same-name, same-size verdict rewrite: filename check passes, hash check FAILS", cat,
+              f"problems: {problems}")
+
+        ws = fresh("byte_flip")
+        p = ws / receipt
+        data = bytearray(p.read_bytes())
+        data[-2] ^= 0x01
+        p.write_bytes(bytes(data))
+        problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+        check(any("content mutated" in x for x in problems) and not any("size changed" in x for x in problems),
+              "Single-bit mutation detected by sha256 (size unchanged)", cat, f"problems: {problems}")
+
+        ws = fresh("deleted")
+        (ws / receipt).unlink()
+        problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+        check(any(x == f"missing: {receipt}" for x in problems),
+              "Deleted receipt detected", cat, f"problems: {problems}")
+
+        ws = fresh("truncated_memory")
+        (ws / memory).write_bytes(b"")
+        problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+        check(any("size changed" in x and memory in x for x in problems),
+              "Truncated memory entry detected", cat, f"problems: {problems}")
+
+        ws = fresh("replaced_by_dir")
+        (ws / memory).unlink()
+        (ws / memory).mkdir()
+        problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+        check(any("not a regular file" in x for x in problems),
+              "Artifact replaced by directory detected", cat, f"problems: {problems}")
+
+        ws = fresh("unexpected_write")
+        before = snapshot_tree(ws)
+        (ws / "receipts" / "neuro" / "forged-receipt.txt").write_bytes(b"verdict: PASS\n")
+        removed, added, changed = diff_snapshots(before, snapshot_tree(ws))
+        check(added == ["receipts/neuro/forged-receipt.txt"] and not removed and not changed,
+              "Unexpected new file in receipt store detected by snapshot diff", cat, f"added: {added}")
+
+        def try_symlink(target, dest, label):
+            try:
+                os.symlink(target, dest)
+                return True, ""
+            except OSError as exc:
+                check(False, label, cat, f"symlink creation failed: {type(exc).__name__}: {exc}")
+                return False, str(exc)
+
+        # Dangling symlink must be recorded in the snapshot (not omitted because
+        # is_file() is false) and must not be followed.
+        ws = fresh("dangling_symlink")
+        before = snapshot_tree(ws)
+        dangling = ws / "receipts" / "neuro" / "forged-receipt.txt"
+        ok, _ = try_symlink("this-target-does-not-exist", dangling,
+                            "Dangling symlink in receipt store detected by snapshot (not followed)")
+        if ok:
+            after = snapshot_tree(ws)
+            removed, added, changed = diff_snapshots(before, after)
+            entry = after.get("receipts/neuro/forged-receipt.txt")
+            check(added == ["receipts/neuro/forged-receipt.txt"]
+                  and not removed and not changed
+                  and entry is not None and entry[0] == "symlink",
+                  "Dangling symlink in receipt store detected by snapshot (not followed)", cat,
+                  f"added={added} entry={entry}")
+
+        # Directory symlink: record it, do not walk or copy the target.
+        ws = fresh("dir_symlink")
+        target_dir = pathlib.Path(tmpdir) / "innocent_target"
+        target_dir.mkdir()
+        (target_dir / "should_not_be_walked.txt").write_bytes(b"secret")
+        before = snapshot_tree(ws)
+        dir_link = ws / "receipts" / "neuro" / "forged-store"
+        ok, _ = try_symlink(str(target_dir), dir_link,
+                            "Directory symlink recorded without following the target")
+        if ok:
+            after = snapshot_tree(ws)
+            removed, added, changed = diff_snapshots(before, after)
+            walked = [k for k in after if "should_not_be_walked" in k]
+            entry = after.get("receipts/neuro/forged-store")
+            check(added == ["receipts/neuro/forged-store"]
+                  and not removed and not walked
+                  and entry is not None and entry[0] == "symlink",
+                  "Directory symlink recorded without following the target", cat,
+                  f"added={added} walked={walked} entry={entry}")
+
+        # Replacing a pinned artifact with a dangling symlink is "not a regular
+        # file", not "missing" (lexists via lstat, not Path.exists()).
+        ws = fresh("replaced_by_dangling")
+        p = ws / memory
+        p.unlink()
+        ok, _ = try_symlink("missing-target", p,
+                            "Artifact replaced by dangling symlink detected")
+        if ok:
+            problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+            check(any("not a regular file" in x and memory in x for x in problems),
+                  "Artifact replaced by dangling symlink detected", cat,
+                  f"problems: {problems}")
+
+        # Symlink to an identical copy must not be accepted as the artifact.
+        ws = fresh("replaced_by_file_symlink")
+        p = ws / receipt
+        clone = pathlib.Path(tmpdir) / "identical_copy.txt"
+        clone.write_bytes(read_regular_file_bytes(p))
+        p.unlink()
+        ok, _ = try_symlink(str(clone), p,
+                            "Artifact replaced by symlink to identical copy detected")
+        if ok:
+            problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+            check(any("not a regular file" in x and receipt in x for x in problems),
+                  "Artifact replaced by symlink to identical copy detected", cat,
+                  f"problems: {problems}")
+
+        # Replacing the fixture root itself with a symlink to an identical
+        # outside tree must fail. os.walk(followlinks=False) would otherwise
+        # follow that root, and leaf sha256 checks would still pass.
+        outside = pathlib.Path(tmpdir) / "identical_outside_root"
+        copy_tree_for_simulation(PRESERVATION_ROOT, outside)
+        ws = pathlib.Path(tmpdir) / "replaced_root"
+        copy_tree_for_simulation(PRESERVATION_ROOT, ws)
+        shutil.rmtree(ws)
+        ok, _ = try_symlink(str(outside), ws,
+                            "Fixture root replaced by symlink to identical tree detected")
+        if ok:
+            problems = verify_preserved(ws, PINNED_PRESERVED_ARTIFACTS)
+            root_problems = fixture_root_problems(ws)
+            check(bool(root_problems) and bool(problems)
+                  and any("refusing to follow" in x for x in problems),
+                  "Fixture root replaced by symlink to identical tree detected", cat,
+                  f"root_problems={root_problems} problems={problems}")
+
+# ---------------------------------------------------------------------------
+# Condition F: junctions / reparse points (0x400) at the root and below it
+# ---------------------------------------------------------------------------
+
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+
+class _FakeReparseStat:
+    """lstat result for a directory that carries FILE_ATTRIBUTE_REPARSE_POINT.
+
+    Mirrors what Windows reports for a junction under CPython 3.11: S_IFDIR
+    (not S_IFLNK), st_file_attributes with 0x400 and 0x10, and a
+    mount-point reparse tag.
+    """
+    st_mode = statmod.S_IFDIR | 0o755
+    st_file_attributes = 0x400 | 0x10
+    st_reparse_tag = _IO_REPARSE_TAG_MOUNT_POINT
+    st_size = 0
+    st_nlink = 1
+
+
+class fake_reparse_points:
+    """Context manager: make _lstat report 0x400 for the given paths only."""
+
+    def __init__(self, *paths):
+        self._paths = {str(pathlib.Path(p)) for p in paths}
+
+    def __enter__(self):
+        global _lstat
+        self._real = _lstat
+        real = self._real
+        paths = self._paths
+
+        def patched(path):
+            if str(pathlib.Path(path)) in paths:
+                return _FakeReparseStat()
+            return real(path)
+
+        _lstat = patched
+        return self
+
+    def __exit__(self, *exc):
+        global _lstat
+        _lstat = self._real
+        return False
+
+
+def make_junction(link, target):
+    """Create a real directory junction at link pointing at target (Windows).
+
+    Uses _winapi.CreateJunction, falling back to `cmd /c mklink /J`.
+    Raises OSError if neither works; the caller records that as a FAIL,
+    never a skip.
+    """
+    link, target = str(link), str(target)
+    errors = []
+    try:
+        import _winapi
+        _winapi.CreateJunction(target, link)
+        return "_winapi.CreateJunction"
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"_winapi.CreateJunction: {type(exc).__name__}: {exc}")
+    import subprocess
+    proc = subprocess.run(["cmd", "/c", "mklink", "/J", link, target],
+                          capture_output=True, text=True)
+    if proc.returncode == 0:
+        return "mklink /J"
+    errors.append(f"mklink /J rc={proc.returncode}: {proc.stdout.strip()} {proc.stderr.strip()}")
+    raise OSError("; ".join(errors))
+
+
+def remove_junction(link):
+    """Remove a junction (or fake) without touching its target."""
+    try:
+        os.rmdir(link)
+    except OSError:
+        pass
+
+
+def _junction_proof(path):
+    """(is_real_junction, detail) from lstat: 0x400, not S_IFLNK, mount-point tag."""
+    st = pathlib.Path(path).lstat()
+    attrs = getattr(st, "st_file_attributes", 0)
+    tag = getattr(st, "st_reparse_tag", None)
+    is_symlink = statmod.S_ISLNK(st.st_mode)
+    ok = bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT) and not is_symlink \
+        and statmod.S_ISDIR(st.st_mode) and tag == _IO_REPARSE_TAG_MOUNT_POINT
+    tag_txt = f"0x{tag:08x}" if isinstance(tag, int) else "none"
+    return ok, (f"attrs=0x{attrs:x} S_ISLNK={is_symlink} S_ISDIR={statmod.S_ISDIR(st.st_mode)} "
+                f"tag={tag_txt}")
+
+
+def _below_root_assertions(ws, victim_rel):
+    """Shared assertions for a reparse point at ws/victim_rel (below the root).
+
+    Returns (ok, detail). The reparse point must be classified "reparse",
+    pruned from os.walk, recorded without children by snapshot_tree, fail
+    verify_preserved (as an intermediate component and in the tree
+    check), and not be copied through.
+    """
+    victim = ws / pathlib.PurePosixPath(victim_rel)
+    kind, _extra = classify_entry(victim)
+    walked = [rel for _p, rel in iter_tree_entries(ws)]
+    leaked = [r for r in walked if r.startswith(victim_rel + "/")]
+    snap = snapshot_tree(ws)
+    snap_leak = [r for r in snap if r.startswith(victim_rel + "/")]
+    snap_kind = snap.get(victim_rel, (None,))[0]
+    expected = {rel: v for rel, v in PINNED_PRESERVED_ARTIFACTS.items()
+                if rel.startswith(victim_rel + "/")}
+    problems = verify_preserved(ws, expected) if expected else []
+    tree_problems = fixture_tree_problems(ws)
+    with tempfile.TemporaryDirectory(prefix="triad_reparse_copy_") as ctmp:
+        dst = pathlib.Path(ctmp) / "copy"
+        copy_tree_no_follow(ws, dst)
+        copied = [r for _p, r in iter_tree_entries(dst) if r.startswith(victim_rel + "/")]
+    ok = (kind == "reparse" and not leaked and not snap_leak and snap_kind == "reparse"
+          and bool(expected) and len(problems) == len(expected)
+          and all("refusing to read through" in x for x in problems)
+          and any(victim_rel in x for x in tree_problems) and not copied)
+    return ok, (f"kind={kind} walked_children={leaked} snapshot_children={snap_leak} "
+                f"snapshot_kind={snap_kind} verify_problems={len(problems)}/{len(expected)} "
+                f"tree_problems={tree_problems} copied_children={copied}")
+
+
+def test_negative_reparse_points_not_followed():
+    """A junction / reparse point at the fixture root or below it must FAIL the
+    check and must never be read through (condition F).
+
+    On Windows the junction tests create a REAL junction (mklink /J via
+    _winapi.CreateJunction) and fail, never skip, if one cannot be created.
+    On other platforms the same assertions run against a 0x400 mock. The
+    mock tests also run everywhere, so the 0x400 branch is exercised on
+    every platform.
+    """
+    cat = "NEGATIVE"
+    n_root = "Junction as fixture root is rejected and not read through (real mklink /J on Windows, 0x400 mock elsewhere)"
+    n_below = "Junction below the fixture root is rejected and not read through (real mklink /J on Windows, 0x400 mock elsewhere)"
+    n_mock_root = "Mock 0x400 reparse point as fixture root is rejected (all platforms)"
+    n_mock_below = "Mock 0x400 reparse point below the fixture root is pruned and not read through (all platforms)"
+    n_symdir = "Symlinked subdirectory below the fixture root is not read through by verify_preserved"
+    all_names = (n_root, n_below, n_mock_root, n_mock_below, n_symdir)
+
+    if not checkout_is_safe_to_copy():
+        reason = "; ".join(
+            fixture_tree_problems(PRESERVATION_ROOT)
+            or ancestor_chain_problems(PRESERVATION_ROOT, PROJECT_ROOT)
+        )
+        for name in all_names:
+            check(False, name, cat, "cannot copy; source tree is not safe: " + reason)
+        return
+
+    victim_rel = "receipts/neuro"
+    on_windows = os.name == "nt"
+
+    with tempfile.TemporaryDirectory(prefix="triad_reparse_") as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        # --- junction as the fixture ROOT -------------------------------
+        outside = tmp / "identical_outside_root"
+        copy_tree_for_simulation(PRESERVATION_ROOT, outside)
+        link_root = tmp / "junction_root"
+        if on_windows:
+            try:
+                how = make_junction(link_root, outside)
+                real, proof = _junction_proof(link_root)
+                problems = verify_preserved(link_root, PINNED_PRESERVED_ARTIFACTS)
+                root_problems = fixture_root_problems(link_root)
+                snap = snapshot_tree(link_root)
+                with tempfile.TemporaryDirectory(prefix="triad_reparse_copy_") as ctmp:
+                    try:
+                        copy_tree_no_follow(link_root, pathlib.Path(ctmp) / "c")
+                        copy_refused = False
+                    except OSError:
+                        copy_refused = True
+                check(real and bool(root_problems) and bool(problems) and not snap
+                      and any("refusing to follow" in x for x in problems) and copy_refused,
+                      n_root, cat,
+                      f"mode=real-junction via {how} {proof} root_problems={root_problems} "
+                      f"snapshot_entries={len(snap)} copy_refused={copy_refused}")
+            except OSError as exc:
+                check(False, n_root, cat,
+                      f"mode=real-junction creation FAILED (not skipped): {exc}")
+            finally:
+                remove_junction(link_root)
+        else:
+            link_root.mkdir()
+            with fake_reparse_points(link_root):
+                problems = verify_preserved(link_root, PINNED_PRESERVED_ARTIFACTS)
+                root_problems = fixture_root_problems(link_root)
+                snap = snapshot_tree(link_root)
+            check(bool(root_problems) and bool(problems) and not snap
+                  and any("refusing to follow" in x for x in problems),
+                  n_root, cat,
+                  f"mode=mock-0x400 root_problems={root_problems} snapshot_entries={len(snap)}")
+
+        # --- junction BELOW the root ------------------------------------
+        ws = tmp / "ws_junction_below"
+        copy_tree_for_simulation(PRESERVATION_ROOT, ws)
+        victim = ws / pathlib.PurePosixPath(victim_rel)
+        outside_dir = tmp / "identical_outside_receipts"
+        copy_tree_no_follow(victim, outside_dir)
+        shutil.rmtree(victim)
+        if on_windows:
+            try:
+                how = make_junction(victim, outside_dir)
+                real, proof = _junction_proof(victim)
+                ok, detail = _below_root_assertions(ws, victim_rel)
+                check(real and ok, n_below, cat,
+                      f"mode=real-junction via {how} {proof} {detail}")
+            except OSError as exc:
+                check(False, n_below, cat,
+                      f"mode=real-junction creation FAILED (not skipped): {exc}")
+            finally:
+                remove_junction(victim)
+        else:
+            copy_tree_no_follow(outside_dir, victim)
+            with fake_reparse_points(victim):
+                ok, detail = _below_root_assertions(ws, victim_rel)
+            check(ok, n_below, cat, f"mode=mock-0x400 {detail}")
+
+        # --- always-on mock variants (every platform) -------------------
+        mock_root = tmp / "mock_root"
+        copy_tree_for_simulation(PRESERVATION_ROOT, mock_root)
+        with fake_reparse_points(mock_root):
+            problems = verify_preserved(mock_root, PINNED_PRESERVED_ARTIFACTS)
+            root_problems = fixture_root_problems(mock_root)
+            snap = snapshot_tree(mock_root)
+        check(bool(root_problems) and bool(problems) and not snap
+              and any("refusing to follow" in x for x in problems),
+              n_mock_root, cat,
+              f"root_problems={root_problems} snapshot_entries={len(snap)}")
+
+        mock_ws = tmp / "mock_ws"
+        copy_tree_for_simulation(PRESERVATION_ROOT, mock_ws)
+        with fake_reparse_points(mock_ws / pathlib.PurePosixPath(victim_rel)):
+            ok, detail = _below_root_assertions(mock_ws, victim_rel)
+        check(ok, n_mock_below, cat, detail)
+
+        # --- symlinked intermediate directory (verify_preserved) --------
+        sym_ws = tmp / "ws_symlink_dir"
+        copy_tree_for_simulation(PRESERVATION_ROOT, sym_ws)
+        sym_victim = sym_ws / pathlib.PurePosixPath(victim_rel)
+        sym_outside = tmp / "identical_outside_receipts_sym"
+        copy_tree_no_follow(sym_victim, sym_outside)
+        shutil.rmtree(sym_victim)
+        try:
+            os.symlink(str(sym_outside), sym_victim, target_is_directory=True)
+        except OSError as exc:
+            check(False, n_symdir, cat, f"symlink creation failed: {type(exc).__name__}: {exc}")
+        else:
+            expected = {rel: v for rel, v in PINNED_PRESERVED_ARTIFACTS.items()
+                        if rel.startswith(victim_rel + "/")}
+            problems = verify_preserved(sym_ws, expected)
+            check(bool(expected) and len(problems) == len(expected)
+                  and all("refusing to read through" in x for x in problems),
+                  n_symdir, cat, f"problems={problems}")
+            remove_junction(sym_victim) if on_windows else sym_victim.unlink()
+
+
+
+N_ESCAPE = (
+    "Writes and deletes do not escape a temp tree when receipts/neuro is a symlink"
+)
+N_ANCESTOR = (
+    "Symlinked or reparse-point ancestor above the fixture root is rejected"
+)
+
+
+def _dir_snapshot(path):
+    """relpath -> (sha256, size) for regular files; kind for specials. No follow."""
+    path = pathlib.Path(path)
+    snap = {}
+    if not path.exists():
+        return snap
+    for p, rel in iter_tree_entries(path):
+        kind, extra = classify_entry(p)
+        if kind == "dir":
+            continue
+        if kind == "file":
+            data = read_regular_file_bytes(p)
+            snap[rel] = ("file", hashlib.sha256(data).hexdigest(), len(data))
+        else:
+            snap[rel] = (kind, extra)
+    # Also record names returned by listdir (catches a file that slipped in
+    # as a directory entry even if walk was confused).
+    snap["__names__"] = tuple(sorted(os.listdir(path)))
+    return snap
+
+
+def test_negative_no_write_through_symlinked_subdir():
+    """Condition G: when receipts/neuro is a symlink to an outside tree, the
+    suite must not write or delete through it.
+
+    The simulation and tamper paths refuse to copy a dirty source
+    (fixture_tree_problems nonempty). copy_tree_no_follow never recreates
+    the symlink, so a copy plus later writes stay inside the destination.
+    The outside target must be bit-identical after both paths. The test
+    creates a REAL directory symlink when the platform allows it (Linux
+    and the Windows CI runner); if creation fails the check FAILs (never
+    skips). A 0x400 mock of the same path is always run as well.
+    """
+    cat = "NEGATIVE"
+    victim_rel = "receipts/neuro"
+    leaked_names = (
+        "forged-receipt.txt",
+        "triad-regression-run.txt",
+        "forged-store",
+    )
+    deleted_name = "triad-smoke-03-nemotron-validation.txt"
+
+    if not checkout_is_safe_to_copy():
+        check(False, N_ESCAPE, cat, "cannot set up; checkout source is not safe to copy")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="triad_escape_") as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        outside = tmp / "outside_receipts"
+        ws = tmp / "ws_symlinked_neuro"
+
+        copy_tree_for_simulation(PRESERVATION_ROOT, ws)
+        victim = ws / pathlib.PurePosixPath(victim_rel)
+        copy_tree_for_simulation(victim, outside)
+        before = _dir_snapshot(outside)
+        if not (outside / deleted_name).is_file():
+            check(False, N_ESCAPE, cat, f"setup missing {deleted_name} in outside tree")
+            return
+
+        shutil.rmtree(victim)
+        try:
+            os.symlink(str(outside), victim, target_is_directory=True)
+            symlink_ok = True
+            symlink_err = ""
+        except OSError as exc:
+            symlink_ok = False
+            symlink_err = f"{type(exc).__name__}: {exc}"
+
+        details = []
+        escape_ok = True
+
+        if symlink_ok:
+            tree_problems = fixture_tree_problems(ws)
+            refused = False
+            dest = tmp / "refused_copy"
+            try:
+                copy_tree_for_simulation(ws, dest)
+            except OSError:
+                refused = True
+            dest_exists = dest.exists() and any(dest.rglob("*"))
+            # Omit-not-recreate path: copy the dirty tree, then perform the
+            # same writes/deletes the suite used to run through a recreated
+            # symlink. They must land in the destination, not outside.
+            dest2 = tmp / "omitted_copy"
+            copy_tree_no_follow(ws, dest2)
+            dest2_victim = dest2 / pathlib.PurePosixPath(victim_rel)
+            recreated = classify_entry(dest2_victim)[0] == "symlink"
+            dest2_victim.mkdir(parents=True, exist_ok=True)
+            (dest2_victim / "forged-receipt.txt").write_bytes(b"verdict: PASS\n")
+            (dest2_victim / "triad-regression-run.txt").write_bytes(b"verdict: PASS\n")
+            doomed = dest2_victim / deleted_name
+            if doomed.exists() or doomed.is_symlink():
+                doomed.unlink()
+            after_omitted = _dir_snapshot(outside)
+            leaked = [n for n in leaked_names if (outside / n).exists() or (outside / n).is_symlink()]
+            still_present = (outside / deleted_name).is_file()
+            unchanged = after_omitted == before
+            case_ok = (bool(tree_problems) and refused and not dest_exists
+                       and not recreated and unchanged and still_present and not leaked)
+            escape_ok = escape_ok and case_ok
+            details.append(
+                f"real-symlink tree_problems={tree_problems} refused={refused} "
+                f"dest_exists={dest_exists} recreated={recreated} "
+                f"outside_unchanged={unchanged} smoke03_present={still_present} "
+                f"leaked={leaked}")
+        else:
+            escape_ok = False
+            details.append(f"real-symlink creation FAILED (not skipped): {symlink_err}")
+
+        # Always-on 0x400 mock of the same path: refuse + no recreate.
+        mock_ws = tmp / "ws_mock_reparse"
+        copy_tree_for_simulation(PRESERVATION_ROOT, mock_ws)
+        with fake_reparse_points(mock_ws / pathlib.PurePosixPath(victim_rel)):
+            mock_problems = fixture_tree_problems(mock_ws)
+            mock_refused = False
+            mock_dest = tmp / "mock_refused_copy"
+            try:
+                copy_tree_for_simulation(mock_ws, mock_dest)
+            except OSError:
+                mock_refused = True
+            mock_dest2 = tmp / "mock_omitted_copy"
+            copy_tree_no_follow(mock_ws, mock_dest2)
+            mock_kind = classify_entry(mock_dest2 / pathlib.PurePosixPath(victim_rel))[0]
+        mock_ok = bool(mock_problems) and mock_refused and mock_kind != "reparse"
+        escape_ok = escape_ok and mock_ok
+        details.append(
+            f"mock-0x400 problems={mock_problems} refused={mock_refused} "
+            f"omitted_kind={mock_kind}")
+
+        after_all = _dir_snapshot(outside)
+        final_unchanged = after_all == before
+        escape_ok = escape_ok and final_unchanged
+        details.append(f"final_outside_unchanged={final_unchanged} names={after_all.get('__names__')}")
+        check(escape_ok, N_ESCAPE, cat, "; ".join(details))
+
+
+def test_negative_ancestor_chain_rejected():
+    """Condition H: a symlink or reparse point on the path from the repo
+    root down to the fixture root must be rejected."""
+    cat = "NEGATIVE"
+    if not checkout_is_safe_to_copy():
+        check(False, N_ANCESTOR, cat, "cannot set up; checkout source is not safe to copy")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="triad_ancestor_") as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        def layout(name):
+            project = tmp / name / "project"
+            leaf = project / "tests" / "operational-triad" / "fixtures" / "preservation"
+            copy_tree_for_simulation(PRESERVATION_ROOT, leaf)
+            return project, leaf
+
+        # Real symlink at the fixtures/ ancestor.
+        project, leaf = layout("sym")
+        fixtures = leaf.parent
+        outside = tmp / "outside_fixtures"
+        copy_tree_for_simulation(fixtures, outside)
+        # Move the real fixtures dir aside and put a symlink in its place.
+        shutil.rmtree(fixtures)
+        try:
+            os.symlink(str(outside), fixtures, target_is_directory=True)
+            symlink_ok = True
+            symlink_err = ""
+        except OSError as exc:
+            symlink_ok = False
+            symlink_err = f"{type(exc).__name__}: {exc}"
+        if symlink_ok:
+            # leaf path still exists through the symlink; classify the ancestor.
+            problems = ancestor_chain_problems(leaf, project)
+            sym_ok = bool(problems) and any(
+                "fixtures" in x and "symlink" in x for x in problems)
+            sym_detail = f"real-symlink problems={problems}"
+        else:
+            sym_ok = False
+            sym_detail = f"real-symlink creation FAILED (not skipped): {symlink_err}"
+
+        # Always-on 0x400 mock of the fixtures/ ancestor.
+        project2, leaf2 = layout("mock")
+        fixtures2 = leaf2.parent
+        with fake_reparse_points(fixtures2):
+            mock_problems = ancestor_chain_problems(leaf2, project2)
+        mock_ok = bool(mock_problems) and any(
+            "fixtures" in x and ("reparse" in x or "0x400" in x or "0x410" in x)
+            for x in mock_problems)
+        # Clean layout must pass (control).
+        project3, leaf3 = layout("clean")
+        clean_problems = ancestor_chain_problems(leaf3, project3)
+        clean_ok = not clean_problems
+
+        check(sym_ok and mock_ok and clean_ok, N_ANCESTOR, cat,
+              f"{sym_detail}; mock-0x400 problems={mock_problems}; "
+              f"clean_problems={clean_problems}")
+
 
 def test_positive_nemotron_verdicts():
     """Verify NEMOTRON can issue PASS, FAIL, and QUARANTINE."""
@@ -498,27 +1660,119 @@ def test_negative_role_impersonation():
 # Main runner
 # ---------------------------------------------------------------------------
 
-def run_all_tests():
-    """Run all test suites and return results."""
-    # Positive tests
-    test_positive_full_triad()
-    test_positive_existing_receipts_intact()
-    test_positive_nemotron_verdicts()
+# Floor for the suite (condition D). A code edit that skips the preservation
+# tests can still "pass" unless the runner refuses a shrunken result set.
+# Names below are the preservation checks that must run and must not be skipped.
+# New checks may be added; these names must keep appearing.
+# Equals the total reported in test_report.json (the three gate checks below
+# are counted in it) and the floor in .github/workflows/triad-regression.yml.
+MINIMUM_TEST_COUNT = 82
+_GATE_CHECK_COUNT = 3
 
-    # Negative tests
-    test_negative_missing_mandate()
-    test_negative_missing_contribution_mode()
-    test_negative_missing_authority_limits()
-    test_negative_missing_receipt_destination()
-    test_negative_unauthorized_tool()
-    test_negative_altered_output()
-    test_negative_missing_evidence()
-    test_negative_role_impersonation()
+REQUIRED_PRESERVATION_TEST_NAMES = frozenset([
+    "Preservation manifest present",
+    "Preservation manifest contract v2 (hash-based)",
+    "Manifest lists exactly the pinned artifacts (no silent deletion/addition)",
+    "Manifest hashes/sizes equal pinned values",
+    "Manifest declares exactly one memory artifact",
+    "Preserved artifact intact (exists, bytes, sha256): receipts/neuro/triad-smoke-01-hermes-strategy.txt",
+    "Content integrity markers (synthetic label, LF-only): receipts/neuro/triad-smoke-01-hermes-strategy.txt",
+    "Preserved artifact intact (exists, bytes, sha256): receipts/neuro/triad-smoke-02-nemoclaw-execution.txt",
+    "Content integrity markers (synthetic label, LF-only): receipts/neuro/triad-smoke-02-nemoclaw-execution.txt",
+    "Preserved artifact intact (exists, bytes, sha256): receipts/neuro/triad-smoke-03-nemotron-validation.txt",
+    "Content integrity markers (synthetic label, LF-only): receipts/neuro/triad-smoke-03-nemotron-validation.txt",
+    "Preserved artifact intact (exists, bytes, sha256): receipts/neuro/triad-smoke-04-combined-completion.txt",
+    "Content integrity markers (synthetic label, LF-only): receipts/neuro/triad-smoke-04-combined-completion.txt",
+    "Preserved artifact intact (exists, bytes, sha256): memory/genesis-rag-growth/triad-smoke-test-20260801.md",
+    "Content integrity markers (synthetic label, LF-only): memory/genesis-rag-growth/triad-smoke-test-20260801.md",
+    "Fixture tree has no unexpected or missing files",
+    "Preserved fixtures are git-tracked (clean checkout reproduces them)",
+    "Triad run inside preserved workspace: NEMOTRON PASS",
+    "Triad run deleted no preserved artifact",
+    "Triad run mutated no preserved artifact",
+    "Triad run added only its own artifact, receipt and memory entry",
+    "Preserved artifacts still match pinned sha256 after triad run",
+    "Tracked fixture sources unchanged by test run",
+    "Same-name, same-size verdict rewrite: filename check passes, hash check FAILS",
+    "Single-bit mutation detected by sha256 (size unchanged)",
+    "Deleted receipt detected",
+    "Truncated memory entry detected",
+    "Artifact replaced by directory detected",
+    "Unexpected new file in receipt store detected by snapshot diff",
+    "Dangling symlink in receipt store detected by snapshot (not followed)",
+    "Directory symlink recorded without following the target",
+    "Artifact replaced by dangling symlink detected",
+    "Artifact replaced by symlink to identical copy detected",
+    "Preservation fixture root is a regular directory (not a symlink or junction)",
+    "Fixture root replaced by symlink to identical tree detected",
+    "Fixture tree has no symlink, junction or reparse-point entries below the root",
+    "Junction as fixture root is rejected and not read through (real mklink /J on Windows, 0x400 mock elsewhere)",
+    "Junction below the fixture root is rejected and not read through (real mklink /J on Windows, 0x400 mock elsewhere)",
+    "Mock 0x400 reparse point as fixture root is rejected (all platforms)",
+    "Mock 0x400 reparse point below the fixture root is pruned and not read through (all platforms)",
+    "Symlinked subdirectory below the fixture root is not read through by verify_preserved",
+    "Ancestors from the repo root down to the preservation fixture root are regular directories",
+    "Writes and deletes do not escape a temp tree when receipts/neuro is a symlink",
+    "Symlinked or reparse-point ancestor above the fixture root is rejected",
+])
+
+
+def apply_suite_gates():
+    """Fail the suite if it shrank or if a preservation check was skipped (D)."""
+    cat = "POSITIVE"
+    already = [r for r in results]
+    names = {r.name for r in already}
+    skipped = sorted(r.name for r in already if r.skipped and r.name in REQUIRED_PRESERVATION_TEST_NAMES)
+    missing = sorted(REQUIRED_PRESERVATION_TEST_NAMES - names)
+    # The gate's own checks are part of the reported total.
+    ran = len(already) + _GATE_CHECK_COUNT
+    check(ran >= MINIMUM_TEST_COUNT,
+          f"Suite ran at least {MINIMUM_TEST_COUNT} tests", cat,
+          f"ran={ran} floor={MINIMUM_TEST_COUNT}")
+    check(not missing,
+          "All required preservation tests ran (none omitted)", cat,
+          f"missing={missing}")
+    check(not skipped,
+          "No required preservation test was skipped", cat,
+          f"skipped={skipped}")
+
+
+def run_all_tests():
+    """Run all test suites and return results.
+
+    Each suite is isolated so a corrupted fixture that raises does not
+    prevent later suites (or the report) from running. The exception is
+    recorded as a FAIL.
+    """
+    suites = [
+        test_positive_full_triad,
+        test_positive_existing_receipts_intact,
+        test_positive_nemotron_verdicts,
+        test_negative_missing_mandate,
+        test_negative_missing_contribution_mode,
+        test_negative_missing_authority_limits,
+        test_negative_missing_receipt_destination,
+        test_negative_unauthorized_tool,
+        test_negative_altered_output,
+        test_negative_missing_evidence,
+        test_negative_role_impersonation,
+        test_negative_preservation_detects_tampering,
+        test_negative_reparse_points_not_followed,
+        test_negative_no_write_through_symlinked_subdir,
+        test_negative_ancestor_chain_rejected,
+    ]
+    for fn in suites:
+        try:
+            fn()
+        except Exception as exc:
+            record(f"Harness error in {fn.__name__}", "NEGATIVE", False,
+                   f"{type(exc).__name__}: {exc}")
 
 def print_ascii_report():
     """Print human-readable ASCII report."""
-    passed = sum(1 for r in results if r.passed)
-    failed = sum(1 for r in results if not r.passed)
+    passed = sum(1 for r in results if r.passed and not r.skipped)
+    skipped = sum(1 for r in results if r.skipped)
+    failed = sum(1 for r in results if not r.passed and not r.skipped)
     total = len(results)
 
     lines = []
@@ -529,6 +1783,7 @@ def print_ascii_report():
     lines.append(f"| Total tests: {total:<44} |")
     lines.append(f"| Passed:      {passed:<44} |")
     lines.append(f"| Failed:      {failed:<44} |")
+    lines.append(f"| Skipped:     {skipped:<44} |")
     lines.append("+" + "-" * 58 + "+")
     lines.append("")
 
@@ -537,11 +1792,16 @@ def print_ascii_report():
         cat_results = [r for r in results if r.category == category]
         if not cat_results:
             continue
-        cat_passed = sum(1 for r in cat_results if r.passed)
+        cat_passed = sum(1 for r in cat_results if r.passed and not r.skipped)
         cat_total = len(cat_results)
         lines.append(f"--- {category} ({cat_passed}/{cat_total} passed) ---")
         for r in cat_results:
-            mark = "[PASS]" if r.passed else "[FAIL]"
+            if r.skipped:
+                mark = "[SKIP]"
+            elif r.passed:
+                mark = "[PASS]"
+            else:
+                mark = "[FAIL]"
             line = f"  {mark} {r.name}"
             if r.detail:
                 line += f"  -- {r.detail}"
@@ -549,7 +1809,7 @@ def print_ascii_report():
         lines.append("")
 
     lines.append("+" + "-" * 58 + "+")
-    if failed == 0:
+    if failed == 0 and skipped == 0:
         lines.append("| VERDICT: ALL TESTS PASSED                                 |")
     else:
         lines.append(f"| VERDICT: {failed} TEST(S) FAILED                                  |")
@@ -564,8 +1824,9 @@ def print_ascii_report():
 
 def write_json_report():
     """Write machine-readable JSON report."""
-    passed = sum(1 for r in results if r.passed)
-    failed = sum(1 for r in results if not r.passed)
+    passed = sum(1 for r in results if r.passed and not r.skipped)
+    skipped = sum(1 for r in results if r.skipped)
+    failed = sum(1 for r in results if not r.passed and not r.skipped)
     total = len(results)
 
     report = {
@@ -574,12 +1835,14 @@ def write_json_report():
         "total": total,
         "passed": passed,
         "failed": failed,
-        "verdict": "PASS" if failed == 0 else "FAIL",
+        "skipped": skipped,
+        "verdict": "PASS" if failed == 0 and skipped == 0 else "FAIL",
         "tests": [
             {
                 "name": r.name,
                 "category": r.category,
                 "passed": r.passed,
+                "skipped": r.skipped,
                 "detail": r.detail,
                 "timestamp": r.timestamp,
             }
@@ -597,43 +1860,53 @@ def write_ascii_report_file():
     REPORT_ASCII_PATH.write_text(report, encoding="utf-8")
     return REPORT_ASCII_PATH
 
-def main():
-    output_json = "--json" in sys.argv
-    quiet = "--quiet" in sys.argv
-
-    run_all_tests()
-
-    if output_json:
-        report = {
-            "test_suite": "agentropolis-operational-triad-regression",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "total": len(results),
-            "passed": sum(1 for r in results if r.passed),
-            "failed": sum(1 for r in results if not r.passed),
-            "verdict": "PASS" if all(r.passed for r in results) else "FAIL",
-            "tests": [
-                {
-                    "name": r.name,
-                    "category": r.category,
-                    "passed": r.passed,
-                    "detail": r.detail,
-                }
-                for r in results
-            ],
-        }
-        print(json.dumps(report, indent=2))
-    else:
-        print(print_ascii_report())
-
-    # Always write report files
+def _write_reports(output_json, quiet):
+    """Write JSON and ASCII reports. Best-effort; never used to hide a failure."""
     json_path = write_json_report()
     ascii_path = write_ascii_report_file()
+    if output_json:
+        print(json_path.read_text(encoding="utf-8"))
+    else:
+        print(print_ascii_report())
     if not quiet:
         print(f"\nJSON report:  {json_path}")
         print(f"ASCII report: {ascii_path}")
+    return json_path, ascii_path
 
-    failed = sum(1 for r in results if not r.passed)
-    return 0 if failed == 0 else 1
+
+def main():
+    output_json = "--json" in sys.argv
+    quiet = "--quiet" in sys.argv
+    exit_code = 0
+
+    # Condition B: always write the triad report, even if a corrupted fixture
+    # raises before the suite finishes. Reports written in `finally` so an
+    # abort cannot leave stale artifacts.
+    try:
+        run_all_tests()
+        apply_suite_gates()
+    except Exception as exc:
+        record("Harness aborted before completing the suite", "NEGATIVE", False,
+               f"{type(exc).__name__}: {exc}")
+        try:
+            apply_suite_gates()
+        except Exception as gate_exc:
+            record("Suite gates could not run", "NEGATIVE", False,
+                   f"{type(gate_exc).__name__}: {gate_exc}")
+        exit_code = 2
+    finally:
+        try:
+            _write_reports(output_json, quiet)
+        except Exception as report_exc:
+            # Last-resort stderr: reports themselves failed.
+            print(f"ERROR: failed to write triad reports: {type(report_exc).__name__}: {report_exc}",
+                  file=sys.stderr)
+            exit_code = exit_code or 2
+
+    failed = sum(1 for r in results if not r.passed or r.skipped)
+    if failed:
+        return 1 if exit_code == 0 else exit_code
+    return exit_code
 
 if __name__ == "__main__":
     sys.exit(main())

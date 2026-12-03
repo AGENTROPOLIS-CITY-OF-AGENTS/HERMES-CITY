@@ -1,0 +1,10 @@
+# CODEOWNERS for the Operational Triad regression suite.
+#
+# This repository had no CODEOWNERS file. The rule below covers only
+# tests/operational-triad/. It does not change branch protection.
+#
+# Owner: @wiredchaos, following the existing Agentropolis pattern in
+# AGENTROPOLIS-BUILDER-COMMONS (`* @wiredchaos`) and this repository's
+# historical commit/PR author. No org team slug is documented for
+# HERMES-CITY; confirm whether a GitHub team should own this path instead.
+tests/operational-triad/ @wiredchaos

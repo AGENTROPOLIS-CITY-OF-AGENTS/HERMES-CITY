@@ -62,7 +62,10 @@ Exit codes:
 | Test | What it verifies |
 |------|-----------------|
 | test_positive_full_triad | Full HERMES -> NEMOCLAW -> NEMOTRON cycle: doctrine retrieval, 16-field packet, bounded execution, exact output, PASS verdict, receipt, memory writeback, no financial authority, human authority retained |
-| test_positive_existing_receipts_intact | The original 4 smoke test receipts + 1 memory entry are preserved on disk |
+| test_positive_existing_receipts_intact | Tracked synthetic fixtures for the 4 smoke-test receipts + 1 memory entry (`fixtures/preservation/`) exist in a clean checkout and match pinned byte counts + sha256 (pinned in the runner AND in `preservation_manifest.json`); a full triad run in an isolated workspace holding them mutates/deletes none and adds only its own artifact, receipt and memory entry. The fixture root must be a regular directory (a symlink or Windows junction root is rejected via lstat; `os.walk(followlinks=False)` would otherwise follow it). Preservation checks accept only regular files (symlinks are not followed). A missing `.git` fails the git-tracked check instead of omitting it. |
+| test_negative_reparse_points_not_followed | A junction (FILE_ATTRIBUTE_REPARSE_POINT, 0x400) at the fixture root or below it is rejected and never read through: `classify_entry` reports it as `reparse`, `os.walk` is pruned, `snapshot_tree`/`verify_preserved`/`copy_tree_no_follow` never read through it, and `verify_preserved` also rejects any intermediate symlink/junction directory component. On Windows the tests create a REAL junction (`_winapi.CreateJunction`, fallback `mklink /J`) and fail (never skip) if one cannot be created; on other platforms the same assertions run against a 0x400 mock. Two further mock tests run on every platform. The CI step also requires that the two junction tests report `mode=real-junction` on the Windows runner. |
+| test_negative_no_write_through_symlinked_subdir / test_negative_ancestor_chain_rejected | Condition G: the simulation and tamper paths refuse to copy a source with any symlink, junction or reparse entry (`fixture_tree_problems` nonempty), and `copy_tree_no_follow` never recreates those entries, so writes and deletes cannot escape to a symlink target. Condition H: every ancestor from the repo root down to the fixture root is lstat-checked (no symlink or reparse). |
+| test_negative_preservation_detects_tampering | Same-name verdict rewrite, single-bit flip, deletion, truncation, directory substitution, an unexpected forged receipt, a dangling symlink in the receipt store, a directory symlink (target not walked), symlink substitution of a pinned artifact, and replacing the fixture root with a symlink to an identical outside tree are all detected (filename-only checks would pass the first two; leaf hashes would pass the symlink-root case) |
 | test_positive_nemotron_verdicts | NEMOTRON can correctly issue PASS, FAIL, and QUARANTINE verdicts |
 
 ### Negative Tests (8 suites)
@@ -84,7 +87,9 @@ Exit codes:
 - Does not modify core Hermes source
 - Does not modify the existing smoke test artifacts (receipts, memory entry)
 - Test workspaces use tempdir — cleaned up automatically
-- No git operations performed by the test runner
+- The runner only uses git to confirm fixtures are tracked (`git ls-files`); it does not commit, push, or modify git state. If `.git` or git is missing, that check FAILs (it is not omitted).
+- Reports (`test_report.json`, `test_report.txt`) are written even if a corrupted fixture raises mid-suite.
+- The suite FAILs if fewer than 82 tests ran (the runner's `MINIMUM_TEST_COUNT` equals the total in `test_report.json` and the floor in `.github/workflows/triad-regression.yml`), if any required preservation test is missing, or if any required preservation test is skipped.
 
 ## Rollback Instructions
 
