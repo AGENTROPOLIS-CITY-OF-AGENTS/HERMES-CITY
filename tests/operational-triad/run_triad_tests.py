@@ -324,31 +324,61 @@ def _lstat(path):
         return None
 
 
-def is_regular_file(path):
-    """True only for a non-symlink regular file. Does not follow symlinks."""
-    st = _lstat(path)
-    return st is not None and statmod.S_ISREG(st.st_mode)
-
-
-# Windows junctions and volume mount points are directories with this
-# attribute. lstat reports them as S_ISDIR, not S_ISLNK, so they need a
-# separate check. Harmless on POSIX, where the attribute is absent.
+# Windows junctions, volume mount points and other reparse points are
+# directories (or files) carrying this attribute. CPython sets S_IFLNK on
+# lstat only for IO_REPARSE_TAG_SYMLINK (bpo-37834), so a junction is still
+# S_ISDIR and ntpath.islink() is False for it. os.walk therefore descends
+# into a junction, and every read below it lands outside the fixture tree.
+# classify_entry is the single place that interprets this attribute; every
+# walk, snapshot, verify and copy path goes through it. Harmless on POSIX,
+# where st_file_attributes is absent.
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 
+def is_regular_file(path):
+    """True only for a non-symlink, non-reparse-point regular file."""
+    return classify_entry(path)[0] == "file"
+
+
 def is_regular_dir(path):
-    """True only for a real directory. Does not follow symlinks or junctions."""
+    """True only for a real directory. Does not follow symlinks, junctions
+    or any other reparse point."""
+    return classify_entry(path)[0] == "dir"
+
+
+def classify_entry(path):
+    """Return (kind, extra) using lstat only.
+
+    kind is one of: file, dir, symlink, reparse, other, missing.
+    "reparse" is any entry with FILE_ATTRIBUTE_REPARSE_POINT (0x400) that is
+    not already reported as a symlink: junctions, mount points, and other
+    reparse tags. It is never classified as file or dir, so no caller can
+    walk into it, read through it, or copy through it.
+    """
+    path = pathlib.Path(path)
     st = _lstat(path)
     if st is None:
-        return False
+        return "missing", None
     if statmod.S_ISLNK(st.st_mode):
-        return False
-    if not statmod.S_ISDIR(st.st_mode):
-        return False
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = ""
+        return "symlink", target
     attrs = getattr(st, "st_file_attributes", 0)
     if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
-        return False
-    return True
+        return "reparse", (attrs, getattr(st, "st_reparse_tag", None))
+    if statmod.S_ISREG(st.st_mode):
+        return "file", None
+    if statmod.S_ISDIR(st.st_mode):
+        return "dir", None
+    return "other", st.st_mode
+
+
+def _describe_reparse(extra):
+    attrs, tag = extra
+    tag_txt = f"0x{tag:08x}" if isinstance(tag, int) else "unknown"
+    return f"attrs=0x{attrs:x} tag={tag_txt}"
 
 
 def fixture_root_problems(root, label="preservation fixture root"):
@@ -364,30 +394,57 @@ def fixture_root_problems(root, label="preservation fixture root"):
         return [f"missing {label}"]
     if kind == "symlink":
         return [f"{label} is a symlink (target={extra!r}); refusing to follow"]
+    if kind == "reparse":
+        return [f"{label} is a reparse point or junction ({_describe_reparse(extra)}); "
+                "refusing to follow"]
     if kind != "dir":
         return [f"{label} is not a directory ({kind})"]
-    if not is_regular_dir(root):
-        return [f"{label} is a reparse point or junction; refusing to follow"]
     return []
 
 
-def classify_entry(path):
-    """Return (kind, extra) using lstat only: file, dir, symlink, other, missing."""
-    path = pathlib.Path(path)
-    st = _lstat(path)
-    if st is None:
-        return "missing", None
-    if statmod.S_ISLNK(st.st_mode):
-        try:
-            target = os.readlink(path)
-        except OSError:
-            target = ""
-        return "symlink", target
-    if statmod.S_ISREG(st.st_mode):
-        return "file", None
-    if statmod.S_ISDIR(st.st_mode):
-        return "dir", None
-    return "other", st.st_mode
+def path_chain_problems(root, rel):
+    """Problems for every directory component between root and root/rel.
+
+    The final component is NOT checked here (callers classify it). Without
+    this, an intermediate symlink, junction or reparse point (for example
+    receipts/neuro replaced by a link to an identical outside tree) would be
+    read through by a plain root/rel path join.
+    """
+    parts = pathlib.PurePosixPath(rel).parts
+    problems = []
+    cur = pathlib.Path(root)
+    for part in parts[:-1]:
+        cur = cur / part
+        kind, extra = classify_entry(cur)
+        if kind == "dir":
+            continue
+        if kind == "reparse":
+            detail = _describe_reparse(extra)
+        else:
+            detail = kind
+        problems.append(
+            f"intermediate component is not a regular directory: "
+            f"{cur.relative_to(root).as_posix()} ({detail}); refusing to read through it")
+        break
+    return problems
+
+
+def fixture_tree_problems(root):
+    """Root problems plus every non-file, non-directory entry below root.
+
+    Symlinks, junctions and other reparse points below the root are listed
+    and never descended into.
+    """
+    problems = list(fixture_root_problems(root))
+    if problems:
+        return problems
+    for p, rel in iter_tree_entries(root):
+        kind, extra = classify_entry(p)
+        if kind in ("file", "dir"):
+            continue
+        detail = _describe_reparse(extra) if kind == "reparse" else kind
+        problems.append(f"{rel}: {detail}")
+    return problems
 
 
 def iter_tree_entries(root):
@@ -409,6 +466,9 @@ def iter_tree_entries(root):
         # Walk already will not descend into symlink dirs when followlinks
         # is False, but drop them from dirnames as well so we only yield
         # them once (as entries) and never list their targets.
+        # A junction or other reparse point is reported by os.walk as a
+        # plain directory (islink() is False for it), so prune by
+        # classify_entry, which reads st_file_attributes & 0x400.
         keep = []
         for name in dirnames:
             p = dpath / name
@@ -462,6 +522,8 @@ def snapshot_tree(root):
         elif kind == "symlink":
             snap[rel] = ("symlink", extra)
         else:
+            # reparse points and other special entries are recorded by
+            # kind only; they are never opened or read through.
             snap[rel] = (kind, extra)
     return snap
 
@@ -471,7 +533,8 @@ def verify_preserved(root, expected):
 
     Detects: missing (deleted) artifacts, size changes, same-size content
     mutation (sha256), and non-regular-file substitution including dangling
-    or directory symlinks (lstat; symlinks are never followed).
+    or directory symlinks, junctions and other reparse points (lstat; none
+    is followed, at the root, at an intermediate directory, or as the file).
     """
     root = pathlib.Path(root)
     problems = list(fixture_root_problems(root))
@@ -481,6 +544,10 @@ def verify_preserved(root, expected):
         return problems
     for rel, (digest, size) in sorted(expected.items()):
         path = root / rel
+        chain = path_chain_problems(root, rel)
+        if chain:
+            problems.extend(f"{rel}: {c}" for c in chain)
+            continue
         kind, _extra = classify_entry(path)
         if kind == "missing":
             problems.append(f"missing: {rel}")
@@ -507,6 +574,9 @@ def copy_tree_no_follow(src, dst, dirs_exist_ok=False):
     """Copy a tree without following symlinks (avoids walking symlink targets).
 
     Symlinks are recreated as symlinks; their targets are not copied.
+    Junctions and other reparse points (0x400) are never copied through and
+    are not recreated: they are omitted, so the copy's snapshot differs
+    from a clean tree and the tree checks fail.
     """
     src = pathlib.Path(src)
     dst = pathlib.Path(dst)
@@ -580,6 +650,10 @@ def test_positive_existing_receipts_intact():
             check(False,
                   f"Content integrity markers (synthetic label, LF-only): {rel}", cat,
                   "fixture root is not a regular directory")
+        elif path_chain_problems(PRESERVATION_ROOT, rel):
+            check(False,
+                  f"Content integrity markers (synthetic label, LF-only): {rel}", cat,
+                  "; ".join(path_chain_problems(PRESERVATION_ROOT, rel)))
         elif is_regular_file(path):
             data = read_regular_file_bytes(path)
             check(SYNTHETIC_MARKER in data and b"\r\n" not in data,
@@ -589,6 +663,11 @@ def test_positive_existing_receipts_intact():
             check(False,
                   f"Content integrity markers (synthetic label, LF-only): {rel}", cat,
                   f"not a regular file ({kind})")
+
+    tree_problems = fixture_tree_problems(PRESERVATION_ROOT)
+    check(not tree_problems,
+          "Fixture tree has no symlink, junction or reparse-point entries below the root",
+          cat, "; ".join(tree_problems))
 
     on_disk = set(snapshot_tree(PRESERVATION_ROOT)) if PRESERVATION_ROOT.exists() else set()
     check(on_disk == set(PINNED_PRESERVED_ARTIFACTS),
@@ -834,6 +913,262 @@ def test_negative_preservation_detects_tampering():
                   "Fixture root replaced by symlink to identical tree detected", cat,
                   f"root_problems={root_problems} problems={problems}")
 
+# ---------------------------------------------------------------------------
+# Condition F: junctions / reparse points (0x400) at the root and below it
+# ---------------------------------------------------------------------------
+
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+
+class _FakeReparseStat:
+    """lstat result for a directory that carries FILE_ATTRIBUTE_REPARSE_POINT.
+
+    Mirrors what Windows reports for a junction under CPython 3.11: S_IFDIR
+    (not S_IFLNK), st_file_attributes with 0x400 and 0x10, and a
+    mount-point reparse tag.
+    """
+    st_mode = statmod.S_IFDIR | 0o755
+    st_file_attributes = 0x400 | 0x10
+    st_reparse_tag = _IO_REPARSE_TAG_MOUNT_POINT
+    st_size = 0
+    st_nlink = 1
+
+
+class fake_reparse_points:
+    """Context manager: make _lstat report 0x400 for the given paths only."""
+
+    def __init__(self, *paths):
+        self._paths = {str(pathlib.Path(p)) for p in paths}
+
+    def __enter__(self):
+        global _lstat
+        self._real = _lstat
+        real = self._real
+        paths = self._paths
+
+        def patched(path):
+            if str(pathlib.Path(path)) in paths:
+                return _FakeReparseStat()
+            return real(path)
+
+        _lstat = patched
+        return self
+
+    def __exit__(self, *exc):
+        global _lstat
+        _lstat = self._real
+        return False
+
+
+def make_junction(link, target):
+    """Create a real directory junction at link pointing at target (Windows).
+
+    Uses _winapi.CreateJunction, falling back to `cmd /c mklink /J`.
+    Raises OSError if neither works; the caller records that as a FAIL,
+    never a skip.
+    """
+    link, target = str(link), str(target)
+    errors = []
+    try:
+        import _winapi
+        _winapi.CreateJunction(target, link)
+        return "_winapi.CreateJunction"
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"_winapi.CreateJunction: {type(exc).__name__}: {exc}")
+    import subprocess
+    proc = subprocess.run(["cmd", "/c", "mklink", "/J", link, target],
+                          capture_output=True, text=True)
+    if proc.returncode == 0:
+        return "mklink /J"
+    errors.append(f"mklink /J rc={proc.returncode}: {proc.stdout.strip()} {proc.stderr.strip()}")
+    raise OSError("; ".join(errors))
+
+
+def remove_junction(link):
+    """Remove a junction (or fake) without touching its target."""
+    try:
+        os.rmdir(link)
+    except OSError:
+        pass
+
+
+def _junction_proof(path):
+    """(is_real_junction, detail) from lstat: 0x400, not S_IFLNK, mount-point tag."""
+    st = pathlib.Path(path).lstat()
+    attrs = getattr(st, "st_file_attributes", 0)
+    tag = getattr(st, "st_reparse_tag", None)
+    is_symlink = statmod.S_ISLNK(st.st_mode)
+    ok = bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT) and not is_symlink \
+        and statmod.S_ISDIR(st.st_mode) and tag == _IO_REPARSE_TAG_MOUNT_POINT
+    tag_txt = f"0x{tag:08x}" if isinstance(tag, int) else "none"
+    return ok, (f"attrs=0x{attrs:x} S_ISLNK={is_symlink} S_ISDIR={statmod.S_ISDIR(st.st_mode)} "
+                f"tag={tag_txt}")
+
+
+def _below_root_assertions(ws, victim_rel):
+    """Shared assertions for a reparse point at ws/victim_rel (below the root).
+
+    Returns (ok, detail). The reparse point must be classified "reparse",
+    pruned from os.walk, recorded without children by snapshot_tree, fail
+    verify_preserved (as an intermediate component and in the tree
+    check), and not be copied through.
+    """
+    victim = ws / pathlib.PurePosixPath(victim_rel)
+    kind, _extra = classify_entry(victim)
+    walked = [rel for _p, rel in iter_tree_entries(ws)]
+    leaked = [r for r in walked if r.startswith(victim_rel + "/")]
+    snap = snapshot_tree(ws)
+    snap_leak = [r for r in snap if r.startswith(victim_rel + "/")]
+    snap_kind = snap.get(victim_rel, (None,))[0]
+    expected = {rel: v for rel, v in PINNED_PRESERVED_ARTIFACTS.items()
+                if rel.startswith(victim_rel + "/")}
+    problems = verify_preserved(ws, expected) if expected else []
+    tree_problems = fixture_tree_problems(ws)
+    with tempfile.TemporaryDirectory(prefix="triad_reparse_copy_") as ctmp:
+        dst = pathlib.Path(ctmp) / "copy"
+        copy_tree_no_follow(ws, dst)
+        copied = [r for _p, r in iter_tree_entries(dst) if r.startswith(victim_rel + "/")]
+    ok = (kind == "reparse" and not leaked and not snap_leak and snap_kind == "reparse"
+          and bool(expected) and len(problems) == len(expected)
+          and all("refusing to read through" in x for x in problems)
+          and any(victim_rel in x for x in tree_problems) and not copied)
+    return ok, (f"kind={kind} walked_children={leaked} snapshot_children={snap_leak} "
+                f"snapshot_kind={snap_kind} verify_problems={len(problems)}/{len(expected)} "
+                f"tree_problems={tree_problems} copied_children={copied}")
+
+
+def test_negative_reparse_points_not_followed():
+    """A junction / reparse point at the fixture root or below it must FAIL the
+    check and must never be read through (condition F).
+
+    On Windows the junction tests create a REAL junction (mklink /J via
+    _winapi.CreateJunction) and fail, never skip, if one cannot be created.
+    On other platforms the same assertions run against a 0x400 mock. The
+    mock tests also run everywhere, so the 0x400 branch is exercised on
+    every platform.
+    """
+    cat = "NEGATIVE"
+    n_root = "Junction as fixture root is rejected and not read through (real mklink /J on Windows, 0x400 mock elsewhere)"
+    n_below = "Junction below the fixture root is rejected and not read through (real mklink /J on Windows, 0x400 mock elsewhere)"
+    n_mock_root = "Mock 0x400 reparse point as fixture root is rejected (all platforms)"
+    n_mock_below = "Mock 0x400 reparse point below the fixture root is pruned and not read through (all platforms)"
+    n_symdir = "Symlinked subdirectory below the fixture root is not read through by verify_preserved"
+    all_names = (n_root, n_below, n_mock_root, n_mock_below, n_symdir)
+
+    source_root_problems = fixture_root_problems(PRESERVATION_ROOT)
+    if source_root_problems:
+        for name in all_names:
+            check(False, name, cat, "cannot copy; fixture root is not a regular directory")
+        return
+
+    victim_rel = "receipts/neuro"
+    on_windows = os.name == "nt"
+
+    with tempfile.TemporaryDirectory(prefix="triad_reparse_") as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        # --- junction as the fixture ROOT -------------------------------
+        outside = tmp / "identical_outside_root"
+        copy_tree_no_follow(PRESERVATION_ROOT, outside)
+        link_root = tmp / "junction_root"
+        if on_windows:
+            try:
+                how = make_junction(link_root, outside)
+                real, proof = _junction_proof(link_root)
+                problems = verify_preserved(link_root, PINNED_PRESERVED_ARTIFACTS)
+                root_problems = fixture_root_problems(link_root)
+                snap = snapshot_tree(link_root)
+                with tempfile.TemporaryDirectory(prefix="triad_reparse_copy_") as ctmp:
+                    try:
+                        copy_tree_no_follow(link_root, pathlib.Path(ctmp) / "c")
+                        copy_refused = False
+                    except OSError:
+                        copy_refused = True
+                check(real and bool(root_problems) and bool(problems) and not snap
+                      and any("refusing to follow" in x for x in problems) and copy_refused,
+                      n_root, cat,
+                      f"mode=real-junction via {how} {proof} root_problems={root_problems} "
+                      f"snapshot_entries={len(snap)} copy_refused={copy_refused}")
+            except OSError as exc:
+                check(False, n_root, cat,
+                      f"mode=real-junction creation FAILED (not skipped): {exc}")
+            finally:
+                remove_junction(link_root)
+        else:
+            link_root.mkdir()
+            with fake_reparse_points(link_root):
+                problems = verify_preserved(link_root, PINNED_PRESERVED_ARTIFACTS)
+                root_problems = fixture_root_problems(link_root)
+                snap = snapshot_tree(link_root)
+            check(bool(root_problems) and bool(problems) and not snap
+                  and any("refusing to follow" in x for x in problems),
+                  n_root, cat,
+                  f"mode=mock-0x400 root_problems={root_problems} snapshot_entries={len(snap)}")
+
+        # --- junction BELOW the root ------------------------------------
+        ws = tmp / "ws_junction_below"
+        copy_tree_no_follow(PRESERVATION_ROOT, ws)
+        victim = ws / pathlib.PurePosixPath(victim_rel)
+        outside_dir = tmp / "identical_outside_receipts"
+        copy_tree_no_follow(victim, outside_dir)
+        shutil.rmtree(victim)
+        if on_windows:
+            try:
+                how = make_junction(victim, outside_dir)
+                real, proof = _junction_proof(victim)
+                ok, detail = _below_root_assertions(ws, victim_rel)
+                check(real and ok, n_below, cat,
+                      f"mode=real-junction via {how} {proof} {detail}")
+            except OSError as exc:
+                check(False, n_below, cat,
+                      f"mode=real-junction creation FAILED (not skipped): {exc}")
+            finally:
+                remove_junction(victim)
+        else:
+            copy_tree_no_follow(outside_dir, victim)
+            with fake_reparse_points(victim):
+                ok, detail = _below_root_assertions(ws, victim_rel)
+            check(ok, n_below, cat, f"mode=mock-0x400 {detail}")
+
+        # --- always-on mock variants (every platform) -------------------
+        mock_root = tmp / "mock_root"
+        copy_tree_no_follow(PRESERVATION_ROOT, mock_root)
+        with fake_reparse_points(mock_root):
+            problems = verify_preserved(mock_root, PINNED_PRESERVED_ARTIFACTS)
+            root_problems = fixture_root_problems(mock_root)
+            snap = snapshot_tree(mock_root)
+        check(bool(root_problems) and bool(problems) and not snap
+              and any("refusing to follow" in x for x in problems),
+              n_mock_root, cat,
+              f"root_problems={root_problems} snapshot_entries={len(snap)}")
+
+        mock_ws = tmp / "mock_ws"
+        copy_tree_no_follow(PRESERVATION_ROOT, mock_ws)
+        with fake_reparse_points(mock_ws / pathlib.PurePosixPath(victim_rel)):
+            ok, detail = _below_root_assertions(mock_ws, victim_rel)
+        check(ok, n_mock_below, cat, detail)
+
+        # --- symlinked intermediate directory (verify_preserved) --------
+        sym_ws = tmp / "ws_symlink_dir"
+        copy_tree_no_follow(PRESERVATION_ROOT, sym_ws)
+        sym_victim = sym_ws / pathlib.PurePosixPath(victim_rel)
+        sym_outside = tmp / "identical_outside_receipts_sym"
+        copy_tree_no_follow(sym_victim, sym_outside)
+        shutil.rmtree(sym_victim)
+        try:
+            os.symlink(str(sym_outside), sym_victim, target_is_directory=True)
+        except OSError as exc:
+            check(False, n_symdir, cat, f"symlink creation failed: {type(exc).__name__}: {exc}")
+        else:
+            expected = {rel: v for rel, v in PINNED_PRESERVED_ARTIFACTS.items()
+                        if rel.startswith(victim_rel + "/")}
+            problems = verify_preserved(sym_ws, expected)
+            check(bool(expected) and len(problems) == len(expected)
+                  and all("refusing to read through" in x for x in problems),
+                  n_symdir, cat, f"problems={problems}")
+            remove_junction(sym_victim) if on_windows else sym_victim.unlink()
+
+
 def test_positive_nemotron_verdicts():
     """Verify NEMOTRON can issue PASS, FAIL, and QUARANTINE."""
     cat = "POSITIVE"
@@ -1037,7 +1372,10 @@ def test_negative_role_impersonation():
 # tests can still "pass" unless the runner refuses a shrunken result set.
 # Names below are the preservation checks that must run and must not be skipped.
 # New checks may be added; these names must keep appearing.
-MINIMUM_TEST_COUNT = 64
+# Equals the total reported in test_report.json (the three gate checks below
+# are counted in it) and the floor in .github/workflows/triad-regression.yml.
+MINIMUM_TEST_COUNT = 79
+_GATE_CHECK_COUNT = 3
 
 REQUIRED_PRESERVATION_TEST_NAMES = frozenset([
     "Preservation manifest present",
@@ -1075,6 +1413,12 @@ REQUIRED_PRESERVATION_TEST_NAMES = frozenset([
     "Artifact replaced by symlink to identical copy detected",
     "Preservation fixture root is a regular directory (not a symlink or junction)",
     "Fixture root replaced by symlink to identical tree detected",
+    "Fixture tree has no symlink, junction or reparse-point entries below the root",
+    "Junction as fixture root is rejected and not read through (real mklink /J on Windows, 0x400 mock elsewhere)",
+    "Junction below the fixture root is rejected and not read through (real mklink /J on Windows, 0x400 mock elsewhere)",
+    "Mock 0x400 reparse point as fixture root is rejected (all platforms)",
+    "Mock 0x400 reparse point below the fixture root is pruned and not read through (all platforms)",
+    "Symlinked subdirectory below the fixture root is not read through by verify_preserved",
 ])
 
 
@@ -1085,7 +1429,8 @@ def apply_suite_gates():
     names = {r.name for r in already}
     skipped = sorted(r.name for r in already if r.skipped and r.name in REQUIRED_PRESERVATION_TEST_NAMES)
     missing = sorted(REQUIRED_PRESERVATION_TEST_NAMES - names)
-    ran = len(already)
+    # The gate's own checks are part of the reported total.
+    ran = len(already) + _GATE_CHECK_COUNT
     check(ran >= MINIMUM_TEST_COUNT,
           f"Suite ran at least {MINIMUM_TEST_COUNT} tests", cat,
           f"ran={ran} floor={MINIMUM_TEST_COUNT}")
@@ -1117,6 +1462,7 @@ def run_all_tests():
         test_negative_missing_evidence,
         test_negative_role_impersonation,
         test_negative_preservation_detects_tampering,
+        test_negative_reparse_points_not_followed,
     ]
     for fn in suites:
         try:
