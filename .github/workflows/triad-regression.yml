@@ -28,7 +28,7 @@ jobs:
       - name: Run Operational Triad Regression Test
         run: python tests/operational-triad/run_triad_tests.py --quiet
 
-      - name: Assert report total >= 79, skipped == 0 and real junction tests ran
+      - name: Assert report total >= 82, skipped == 0 and real junction tests ran
         shell: python
         run: |
           import json
@@ -53,8 +53,8 @@ jobs:
           )
 
           errors = []
-          if not isinstance(total, int) or total < 79:
-              errors.append(f"total must be an integer >= 79, got {total!r}")
+          if not isinstance(total, int) or total < 82:
+              errors.append(f"total must be an integer >= 82, got {total!r}")
           if not isinstance(skipped, int) or skipped != 0:
               errors.append(f"skipped must be 0, got {skipped!r}")
           if not isinstance(tests, list) or (
@@ -98,7 +98,7 @@ jobs:
                   print(f"FAIL: {err}")
               sys.exit(1)
 
-          print("OK: report total >= 79, skipped == 0, real junction tests ran")
+          print("OK: report total >= 82, skipped == 0, real junction tests ran")
 
       - name: Upload test report (JSON)
         if: always()
