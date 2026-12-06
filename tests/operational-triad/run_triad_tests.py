@@ -33,7 +33,20 @@ from datetime import datetime, timezone
 # Configuration
 # ---------------------------------------------------------------------------
 
-SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+def _absolute_unresolved(path):
+    """Return an absolute path without following symlinks (no Path.resolve).
+
+    A symlink at tests/ or tests/operational-triad must stay visible in
+    SCRIPT_DIR / PROJECT_ROOT so the ancestor check can flag it (H3).
+    """
+    path = pathlib.Path(path)
+    if not path.is_absolute():
+        path = pathlib.Path(os.getcwd()) / path
+    return pathlib.Path(os.path.normpath(str(path)))
+
+
+# Unresolved on purpose: resolve() would hide a symlink in the runner's own path.
+SCRIPT_DIR = _absolute_unresolved(__file__).parent
 PROJECT_ROOT = SCRIPT_DIR.parent.parent  # HERMES-CITY root
 FIXTURES_DIR = SCRIPT_DIR / "fixtures"
 EXPECTED_OUTPUT_PATH = FIXTURES_DIR / "expected_output.txt"
@@ -218,14 +231,40 @@ def nemotron_quarantine(evidence, reason):
 # POSITIVE TESTS
 # ---------------------------------------------------------------------------
 
+_FULL_TRIAD_NAMES = (
+    "HERMES retrieves doctrine schema",
+    "HERMES packet: all 16 fields present",
+    "HERMES packet: no empty fields",
+    "HERMES assigns contribution_mode=asset_creation",
+    "NEMOCLAW file created",
+    "NEMOCLAW byte count=26",
+    "NEMOCLAW no extra files",
+    "NEMOTRON verdict=PASS",
+    "NEMOTRON all checks passed",
+    "Receipt status=COMPLETE",
+    "Receipt NEMOTRON verdict=PASS",
+    "Memory writeback verified=true",
+    "No financial authority (budget=0)",
+    "Human authority retained (approval required)",
+)
+
+
 def test_positive_full_triad():
     """Full triad: HERMES plans -> NEMOCLAW executes -> NEMOTRON verifies."""
     cat = "POSITIVE"
+    # expected_schema.json lives under fixtures/. Do not read it through a
+    # symlinked or reparse-point ancestor (H2).
+    early = checkout_ancestor_problems()
+    if early:
+        reason = "; ".join(early)
+        for name in _FULL_TRIAD_NAMES:
+            check(False, name, cat, "cannot read fixtures; unsafe ancestor: " + reason)
+        return
     with tempfile.TemporaryDirectory(prefix="triad_pos_") as tmpdir:
         workspace = pathlib.Path(tmpdir)
 
         # HERMES: retrieve doctrine (schema fixture), produce plan
-        schema = json.loads(EXPECTED_SCHEMA_PATH.read_text())
+        schema = json.loads(read_regular_file_bytes(EXPECTED_SCHEMA_PATH).decode("utf-8"))
         check(bool(schema), "HERMES retrieves doctrine schema", cat)
 
         # HERMES: produce execution packet
@@ -486,13 +525,49 @@ def ancestor_chain_problems(leaf, stop, label="preservation fixture ancestor"):
     return problems
 
 
-def checkout_is_safe_to_copy():
-    """False if the checkout root, anything below it, or any ancestor of it
-    is a symlink, junction or other non-regular entry."""
-    return not (
-        fixture_tree_problems(PRESERVATION_ROOT)
-        or ancestor_chain_problems(PRESERVATION_ROOT, PROJECT_ROOT)
-    )
+def checkout_ancestor_problems(project=None, fixture_root=None, runner_dir=None):
+    """Problems for the unresolved path from the repo root down to the
+    runner directory and down to the fixture root (conditions H, H3).
+
+    Ancestor checks run first and do not walk or open children of a
+    non-regular directory, so a symlinked fixtures/ or tests/ is flagged
+    without reading through it (H2).
+    """
+    project = pathlib.Path(project if project is not None else PROJECT_ROOT)
+    fixture_root = pathlib.Path(
+        fixture_root if fixture_root is not None else PRESERVATION_ROOT)
+    runner_dir = pathlib.Path(runner_dir if runner_dir is not None else SCRIPT_DIR)
+    problems = []
+    problems.extend(ancestor_chain_problems(
+        runner_dir, project, label="runner ancestor"))
+    problems.extend(ancestor_chain_problems(
+        fixture_root, project, label="preservation fixture ancestor"))
+    return problems
+
+
+def _path_is_under(path, root):
+    try:
+        pathlib.Path(path).relative_to(pathlib.Path(root))
+        return True
+    except ValueError:
+        return False
+
+
+def checkout_is_safe_to_copy(root=None, project=None, runner_dir=None):
+    """False if the checkout root, anything below it, any ancestor of it,
+    or any ancestor of the runner directory is a symlink, junction or
+    other non-regular entry.
+
+    Ancestors are checked FIRST so a dirty fixtures/ or tests/ is not
+    walked by fixture_tree_problems.
+    """
+    root = pathlib.Path(root if root is not None else PRESERVATION_ROOT)
+    project = pathlib.Path(project if project is not None else PROJECT_ROOT)
+    runner_dir = pathlib.Path(runner_dir if runner_dir is not None else SCRIPT_DIR)
+    if checkout_ancestor_problems(project=project, fixture_root=root,
+                                  runner_dir=runner_dir):
+        return False
+    return not fixture_tree_problems(root)
 
 
 def copy_tree_for_simulation(src, dst, dirs_exist_ok=False):
@@ -568,8 +643,14 @@ def snapshot_tree(root):
     directory) and other special entries are recorded as (kind, extra)
     without following the target. Directory containers themselves are
     omitted; a directory symlink is recorded, not walked.
+
+    If root sits under the checkout and an ancestor is a symlink or
+    reparse point, return an empty snapshot and do not walk or read
+    through it (condition H2).
     """
     root = pathlib.Path(root)
+    if _path_is_under(root, PROJECT_ROOT) and checkout_ancestor_problems():
+        return {}
     snap = {}
     for p, rel in iter_tree_entries(root):
         kind, extra = classify_entry(p)
@@ -594,8 +675,16 @@ def verify_preserved(root, expected):
     mutation (sha256), and non-regular-file substitution including dangling
     or directory symlinks, junctions and other reparse points (lstat; none
     is followed, at the root, at an intermediate directory, or as the file).
+
+    If root sits under the checkout and an ancestor is a symlink or
+    reparse point, return those ancestor problems and do not read
+    children through it (condition H2).
     """
     root = pathlib.Path(root)
+    if _path_is_under(root, PROJECT_ROOT):
+        ancestor = checkout_ancestor_problems()
+        if ancestor:
+            return list(ancestor)
     problems = list(fixture_root_problems(root))
     if problems:
         # Do not read children through a symlink/junction root; those
@@ -657,15 +746,69 @@ def copy_tree_no_follow(src, dst, dirs_exist_ok=False):
 
 
 def load_preservation_manifest():
+    """Load the manifest only after the checkout ancestor chain is clean.
+
+    A symlinked fixtures/ would otherwise make this read land in an
+    outside tree before the positive-suite ancestor check ran (H2).
+    """
+    if checkout_ancestor_problems():
+        return None
     if not is_regular_file(PRESERVATION_MANIFEST_PATH):
         return None
     return json.loads(read_regular_file_bytes(PRESERVATION_MANIFEST_PATH).decode("utf-8"))
+
+
+# Remaining positive-suite names recorded without I/O when an ancestor is unsafe.
+# (The two ancestor-check names themselves are recorded before this list.)
+def _preservation_positive_io_names():
+    names = [
+        "Preservation manifest present",
+        "Preservation manifest contract v2 (hash-based)",
+        "Manifest lists exactly the pinned artifacts (no silent deletion/addition)",
+        "Manifest hashes/sizes equal pinned values",
+        "Manifest declares exactly one memory artifact",
+        "Preservation fixture root is a regular directory (not a symlink or junction)",
+    ]
+    for rel in PINNED_PRESERVED_ARTIFACTS:
+        names.append(f"Preserved artifact intact (exists, bytes, sha256): {rel}")
+        names.append(f"Content integrity markers (synthetic label, LF-only): {rel}")
+    names.extend([
+        "Fixture tree has no symlink, junction or reparse-point entries below the root",
+        "Fixture tree has no unexpected or missing files",
+        "Preserved fixtures are git-tracked (clean checkout reproduces them)",
+        "Triad run inside preserved workspace: NEMOTRON PASS",
+        "Triad run deleted no preserved artifact",
+        "Triad run mutated no preserved artifact",
+        "Triad run added only its own artifact, receipt and memory entry",
+        "Preserved artifacts still match pinned sha256 after triad run",
+        "Tracked fixture sources unchanged by test run",
+    ])
+    return names
 
 
 def test_positive_existing_receipts_intact():
     """Preserved receipts + memory are intact BY CONTENT, in a clean checkout,
     and survive a full triad run without mutation or deletion."""
     cat = "POSITIVE"
+    # Condition H / H2 / H3: check the unresolved ancestor chains FIRST,
+    # before the manifest, verify_preserved, snapshot_tree or any other
+    # fixture read. A symlink at fixtures/, tests/, or
+    # tests/operational-triad would otherwise be followed by those reads.
+    runner_problems = ancestor_chain_problems(
+        SCRIPT_DIR, PROJECT_ROOT, label="runner ancestor")
+    ancestor_problems = ancestor_chain_problems(PRESERVATION_ROOT, PROJECT_ROOT)
+    check(not runner_problems,
+          "Ancestors from the repo root down to the triad runner directory are regular directories",
+          cat, "; ".join(runner_problems))
+    check(not ancestor_problems,
+          "Ancestors from the repo root down to the preservation fixture root are regular directories",
+          cat, "; ".join(ancestor_problems))
+    if runner_problems or ancestor_problems:
+        reason = "; ".join(runner_problems or ancestor_problems)
+        for name in _preservation_positive_io_names():
+            check(False, name, cat, "cannot read fixtures; unsafe ancestor: " + reason)
+        return
+
     manifest = load_preservation_manifest()
     if not check(manifest is not None, "Preservation manifest present", cat,
                  f"path: {PRESERVATION_MANIFEST_PATH}"):
@@ -692,13 +835,8 @@ def test_positive_existing_receipts_intact():
     check(not root_problems,
           "Preservation fixture root is a regular directory (not a symlink or junction)",
           cat, "; ".join(root_problems))
-    # Condition H: a symlink or reparse point ABOVE the fixture root
-    # (for example tests/operational-triad/fixtures) would also make every
-    # child read land in an outside tree. Check each ancestor.
-    ancestor_problems = ancestor_chain_problems(PRESERVATION_ROOT, PROJECT_ROOT)
-    check(not ancestor_problems,
-          "Ancestors from the repo root down to the preservation fixture root are regular directories",
-          cat, "; ".join(ancestor_problems))
+    # Ancestor checks were already recorded at the start of this suite
+    # (before any fixture read). ancestor_problems is empty on this path.
 
     # Existence + size + sha256 + content markers of the tracked fixtures.
     for rel, (digest, size) in PINNED_PRESERVED_ARTIFACTS.items():
@@ -1456,9 +1594,363 @@ def test_negative_ancestor_chain_rejected():
         clean_problems = ancestor_chain_problems(leaf3, project3)
         clean_ok = not clean_problems
 
-        check(sym_ok and mock_ok and clean_ok, N_ANCESTOR, cat,
+        # Independent assertion (N4): checkout_is_safe_to_copy must itself
+        # report the dirty ancestor, not only the raw ancestor_chain_problems
+        # result. Forcing that helper true would fail this check.
+        runner2 = project2 / "tests" / "operational-triad"
+        runner = project / "tests" / "operational-triad"
+        safe_sym = checkout_is_safe_to_copy(
+            root=leaf, project=project, runner_dir=runner) if symlink_ok else True
+        with fake_reparse_points(fixtures2):
+            safe_mock = checkout_is_safe_to_copy(
+                root=leaf2, project=project2, runner_dir=runner2)
+        safe_clean = checkout_is_safe_to_copy(
+            root=leaf3, project=project3,
+            runner_dir=project3 / "tests" / "operational-triad")
+        n4_ok = (not safe_sym) and (not safe_mock) and safe_clean
+
+        check(sym_ok and mock_ok and clean_ok and n4_ok, N_ANCESTOR, cat,
               f"{sym_detail}; mock-0x400 problems={mock_problems}; "
-              f"clean_problems={clean_problems}")
+              f"clean_problems={clean_problems}; safe_sym={safe_sym} "
+              f"safe_mock={safe_mock} safe_clean={safe_clean}")
+
+
+
+N_NO_READ = (
+    "Nothing is read through a symlinked or reparse-point ancestor before the ancestor check fails"
+)
+N_RUNNER = (
+    "Symlinked or reparse-point ancestor of the runner directory is rejected"
+)
+
+
+class _CheckoutRedirect:
+    """Temporarily point checkout globals at a temp project layout."""
+
+    def __init__(self, project, runner_dir, fixtures_dir, preservation_root):
+        self.project = pathlib.Path(project)
+        self.runner_dir = pathlib.Path(runner_dir)
+        self.fixtures_dir = pathlib.Path(fixtures_dir)
+        self.preservation_root = pathlib.Path(preservation_root)
+
+    def __enter__(self):
+        global PROJECT_ROOT, SCRIPT_DIR, FIXTURES_DIR, PRESERVATION_ROOT
+        global PRESERVATION_MANIFEST_PATH, EXPECTED_SCHEMA_PATH, EXPECTED_OUTPUT_PATH
+        self._saved = {
+            "PROJECT_ROOT": PROJECT_ROOT,
+            "SCRIPT_DIR": SCRIPT_DIR,
+            "FIXTURES_DIR": FIXTURES_DIR,
+            "PRESERVATION_ROOT": PRESERVATION_ROOT,
+            "PRESERVATION_MANIFEST_PATH": PRESERVATION_MANIFEST_PATH,
+            "EXPECTED_SCHEMA_PATH": EXPECTED_SCHEMA_PATH,
+            "EXPECTED_OUTPUT_PATH": EXPECTED_OUTPUT_PATH,
+        }
+        PROJECT_ROOT = self.project
+        SCRIPT_DIR = self.runner_dir
+        FIXTURES_DIR = self.fixtures_dir
+        PRESERVATION_ROOT = self.preservation_root
+        PRESERVATION_MANIFEST_PATH = FIXTURES_DIR / "preservation_manifest.json"
+        EXPECTED_SCHEMA_PATH = FIXTURES_DIR / "expected_schema.json"
+        EXPECTED_OUTPUT_PATH = FIXTURES_DIR / "expected_output.txt"
+        return self
+
+    def __exit__(self, *exc):
+        global PROJECT_ROOT, SCRIPT_DIR, FIXTURES_DIR, PRESERVATION_ROOT
+        global PRESERVATION_MANIFEST_PATH, EXPECTED_SCHEMA_PATH, EXPECTED_OUTPUT_PATH
+        PROJECT_ROOT = self._saved["PROJECT_ROOT"]
+        SCRIPT_DIR = self._saved["SCRIPT_DIR"]
+        FIXTURES_DIR = self._saved["FIXTURES_DIR"]
+        PRESERVATION_ROOT = self._saved["PRESERVATION_ROOT"]
+        PRESERVATION_MANIFEST_PATH = self._saved["PRESERVATION_MANIFEST_PATH"]
+        EXPECTED_SCHEMA_PATH = self._saved["EXPECTED_SCHEMA_PATH"]
+        EXPECTED_OUTPUT_PATH = self._saved["EXPECTED_OUTPUT_PATH"]
+        return False
+
+
+class _ReadThroughSpy:
+    """Record opens, walks and child lstats that land in a forbidden tree."""
+
+    def __init__(self, forbidden_roots, allowed_exact=()):
+        self.hits = []
+        self.forbidden = [pathlib.Path(p) for p in forbidden_roots]
+        self.allowed_exact = {str(pathlib.Path(p)) for p in allowed_exact}
+
+    def _through(self, path):
+        path = pathlib.Path(path)
+        if str(path) in self.allowed_exact:
+            return False
+        for root in self.forbidden:
+            try:
+                path.relative_to(root)
+                if path != root:
+                    return True
+            except ValueError:
+                pass
+            try:
+                resolved = path.resolve()
+                root_res = root.resolve()
+                resolved.relative_to(root_res)
+                if resolved != root_res:
+                    return True
+            except (ValueError, OSError):
+                pass
+        return False
+
+    def __enter__(self):
+        global _lstat, read_regular_file_bytes
+        self._real_lstat = _lstat
+        self._real_read = read_regular_file_bytes
+        self._real_open = os.open
+        self._real_walk = os.walk
+        self._real_scandir = os.scandir
+        self._real_copyfile = shutil.copyfile
+        spy = self
+
+        def wrapped_lstat(path):
+            if spy._through(path):
+                spy.hits.append(("lstat", str(path)))
+            return spy._real_lstat(path)
+
+        def wrapped_read(path):
+            if spy._through(path):
+                spy.hits.append(("read", str(path)))
+            return spy._real_read(path)
+
+        def wrapped_open(path, *args, **kwargs):
+            if spy._through(path):
+                spy.hits.append(("open", str(path)))
+            return spy._real_open(path, *args, **kwargs)
+
+        def wrapped_walk(top, *args, **kwargs):
+            if spy._through(top):
+                spy.hits.append(("walk", str(top)))
+            return spy._real_walk(top, *args, **kwargs)
+
+        def wrapped_scandir(path="."):
+            if spy._through(path):
+                spy.hits.append(("scandir", str(path)))
+            return spy._real_scandir(path)
+
+        def wrapped_copyfile(src, dst, *args, **kwargs):
+            if spy._through(src) or spy._through(dst):
+                spy.hits.append(("copyfile", str(src)))
+            return spy._real_copyfile(src, dst, *args, **kwargs)
+
+        _lstat = wrapped_lstat
+        read_regular_file_bytes = wrapped_read
+        os.open = wrapped_open
+        os.walk = wrapped_walk
+        os.scandir = wrapped_scandir
+        shutil.copyfile = wrapped_copyfile
+        return self
+
+    def __exit__(self, *exc):
+        global _lstat, read_regular_file_bytes
+        _lstat = self._real_lstat
+        read_regular_file_bytes = self._real_read
+        os.open = self._real_open
+        os.walk = self._real_walk
+        os.scandir = self._real_scandir
+        shutil.copyfile = self._real_copyfile
+        return False
+
+
+def _exercise_gated_reads():
+    """Call the functions the suite uses after the ancestor check.
+
+    Returns (ancestor_problems, manifest, verify_problems, snapshot).
+    """
+    problems = checkout_ancestor_problems()
+    manifest = load_preservation_manifest()
+    verify = verify_preserved(PRESERVATION_ROOT, PINNED_PRESERVED_ARTIFACTS)
+    snap = snapshot_tree(PRESERVATION_ROOT)
+    # The full-triad schema read is also gated; try the same path.
+    schema_read = False
+    try:
+        if not problems:
+            read_regular_file_bytes(EXPECTED_SCHEMA_PATH)
+            schema_read = True
+    except OSError:
+        schema_read = False
+    return problems, manifest, verify, snap, schema_read
+
+
+def test_negative_no_read_through_unsafe_ancestor():
+    """Condition H2: an unsafe ancestor is flagged before any child is read
+    or walked. Covers a real directory symlink at fixtures/ and a 0x400 mock.
+    """
+    cat = "NEGATIVE"
+    if not checkout_is_safe_to_copy():
+        check(False, N_NO_READ, cat, "cannot set up; checkout source is not safe to copy")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="triad_noread_") as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        def layout(name):
+            project = tmp / name / "project"
+            runner = project / "tests" / "operational-triad"
+            fixtures = runner / "fixtures"
+            leaf = fixtures / "preservation"
+            copy_tree_for_simulation(PRESERVATION_ROOT, leaf)
+            # The real checkout also has expected_schema.json next to preservation/.
+            if EXPECTED_SCHEMA_PATH.is_file():
+                (fixtures / "expected_schema.json").write_bytes(
+                    read_regular_file_bytes(EXPECTED_SCHEMA_PATH))
+            if PRESERVATION_MANIFEST_PATH.is_file():
+                (fixtures / "preservation_manifest.json").write_bytes(
+                    read_regular_file_bytes(PRESERVATION_MANIFEST_PATH))
+            return project, runner, fixtures, leaf
+
+        # --- real symlink at fixtures/ ---------------------------------
+        project, runner, fixtures, leaf = layout("sym")
+        outside = tmp / "outside_fixtures"
+        copy_tree_for_simulation(fixtures, outside)
+        shutil.rmtree(fixtures)
+        try:
+            os.symlink(str(outside), fixtures, target_is_directory=True)
+            symlink_ok, symlink_err = True, ""
+        except OSError as exc:
+            symlink_ok, symlink_err = False, f"{type(exc).__name__}: {exc}"
+
+        if symlink_ok:
+            with _CheckoutRedirect(project, runner, fixtures, leaf):
+                with _ReadThroughSpy([outside, fixtures], allowed_exact=[fixtures]) as spy:
+                    problems, manifest, verify, snap, schema_read = _exercise_gated_reads()
+            # lstat of the symlink itself is allowed; no child access.
+            child_hits = spy.hits
+            sym_ok = (bool(problems) and manifest is None and bool(verify)
+                      and snap == {} and not schema_read and not child_hits)
+            sym_detail = (f"real-symlink problems={problems} manifest={manifest is not None} "
+                          f"verify={len(verify)} snap={len(snap)} schema_read={schema_read} "
+                          f"hits={child_hits}")
+        else:
+            sym_ok, sym_detail = False, f"real-symlink creation FAILED (not skipped): {symlink_err}"
+
+        # --- 0x400 mock at fixtures/ -----------------------------------
+        project2, runner2, fixtures2, leaf2 = layout("mock")
+        with _CheckoutRedirect(project2, runner2, fixtures2, leaf2):
+            with fake_reparse_points(fixtures2):
+                with _ReadThroughSpy([fixtures2], allowed_exact=[fixtures2]) as spy2:
+                    problems2, manifest2, verify2, snap2, schema_read2 = _exercise_gated_reads()
+        mock_ok = (bool(problems2) and manifest2 is None and bool(verify2)
+                   and snap2 == {} and not schema_read2 and not spy2.hits)
+        mock_detail = (f"mock-0x400 problems={problems2} manifest={manifest2 is not None} "
+                       f"verify={len(verify2)} snap={len(snap2)} schema_read={schema_read2} "
+                       f"hits={spy2.hits}")
+
+        # Control: a clean layout may be read.
+        project3, runner3, fixtures3, leaf3 = layout("clean")
+        with _CheckoutRedirect(project3, runner3, fixtures3, leaf3):
+            problems3, manifest3, verify3, snap3, schema_read3 = _exercise_gated_reads()
+        # The temp preservation copy may lack expected_schema / full tree; we
+        # only require that the ancestor check is clean and the gates run.
+        clean_ok = not problems3
+
+        check(sym_ok and mock_ok and clean_ok, N_NO_READ, cat,
+              f"{sym_detail}; {mock_detail}; clean_problems={problems3}")
+
+
+def test_negative_runner_ancestor_rejected():
+    """Condition H3: a symlink or reparse point at tests/ or
+    tests/operational-triad (the runner's own directory chain) is
+    rejected without Path.resolve hiding it.
+    """
+    cat = "NEGATIVE"
+    if not checkout_is_safe_to_copy():
+        check(False, N_RUNNER, cat, "cannot set up; checkout source is not safe to copy")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="triad_runneranc_") as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        def layout(name):
+            project = tmp / name / "project"
+            runner = project / "tests" / "operational-triad"
+            runner.mkdir(parents=True)
+            # A tiny regular file so the dir is real; no need for a full runner copy.
+            (runner / "placeholder.py").write_text("# placeholder\n", encoding="utf-8")
+            return project, runner
+
+        # Real symlink at tests/operational-triad.
+        project, runner = layout("sym")
+        outside = tmp / "outside_runner"
+        copy_tree_for_simulation(runner, outside) if is_regular_dir(runner) else None
+        # copy_tree_for_simulation needs a tree of regular files; runner is regular.
+        shutil.rmtree(outside, ignore_errors=True)
+        copy_tree_for_simulation(runner, outside)
+        shutil.rmtree(runner)
+        try:
+            os.symlink(str(outside), runner, target_is_directory=True)
+            symlink_ok, symlink_err = True, ""
+        except OSError as exc:
+            symlink_ok, symlink_err = False, f"{type(exc).__name__}: {exc}"
+        if symlink_ok:
+            # Use the unresolved symlink path, not resolve().
+            unresolved = project / "tests" / "operational-triad"
+            problems = ancestor_chain_problems(
+                unresolved, project, label="runner ancestor")
+            also = checkout_ancestor_problems(
+                project=project,
+                fixture_root=unresolved / "fixtures" / "preservation",
+                runner_dir=unresolved)
+            # fixture_root may be missing; ancestor_chain will report missing or
+            # hit the runner symlink first. The runner chain must flag it.
+            sym_ok = bool(problems) and any("operational-triad" in x and "symlink" in x
+                                            for x in problems)
+            # checkout_ancestor_problems should also be nonempty.
+            sym_ok = sym_ok and bool(also)
+            # resolve() would hide it — confirm _absolute_unresolved keeps
+            # the symlink path and Path.resolve() jumps to the target.
+            computed_dir = _absolute_unresolved(unresolved / "placeholder.py").parent
+            unresolved_kept = computed_dir == pathlib.Path(os.path.normpath(str(unresolved)))
+            hidden = ancestor_chain_problems(
+                pathlib.Path(unresolved / "placeholder.py").resolve().parent,
+                project.resolve(), label="runner ancestor")
+            sym_ok = sym_ok and unresolved_kept
+            sym_detail = (f"real-symlink problems={problems} also={also} "
+                          f"unresolved_kept={unresolved_kept} computed={computed_dir} "
+                          f"resolved_check={hidden}")
+        else:
+            sym_ok, sym_detail = False, f"real-symlink creation FAILED (not skipped): {symlink_err}"
+
+        # 0x400 mock of the runner directory.
+        project2, runner2 = layout("mock")
+        with fake_reparse_points(runner2):
+            mock_problems = ancestor_chain_problems(
+                runner2, project2, label="runner ancestor")
+        mock_ok = bool(mock_problems) and any(
+            "operational-triad" in x and ("reparse" in x or "0x400" in x or "0x410" in x)
+            for x in mock_problems)
+
+        # Also a real-symlink / mock at tests/ itself.
+        project3, runner3 = layout("sym_tests")
+        tests_dir = project3 / "tests"
+        outside_tests = tmp / "outside_tests"
+        shutil.copytree(tests_dir, outside_tests, symlinks=False)
+        shutil.rmtree(tests_dir)
+        try:
+            os.symlink(str(outside_tests), tests_dir, target_is_directory=True)
+            tests_ok, tests_err = True, ""
+        except OSError as exc:
+            tests_ok, tests_err = False, f"{type(exc).__name__}: {exc}"
+        if tests_ok:
+            unresolved_runner = project3 / "tests" / "operational-triad"
+            tests_problems = ancestor_chain_problems(
+                unresolved_runner, project3, label="runner ancestor")
+            tests_flagged = bool(tests_problems) and any("symlink" in x for x in tests_problems)
+            tests_detail = f"tests-symlink problems={tests_problems}"
+        else:
+            tests_flagged, tests_detail = False, f"tests-symlink creation FAILED: {tests_err}"
+
+        project4, runner4 = layout("clean")
+        clean_problems = ancestor_chain_problems(
+            runner4, project4, label="runner ancestor")
+        clean_ok = not clean_problems
+
+        check(sym_ok and mock_ok and tests_flagged and clean_ok, N_RUNNER, cat,
+              f"{sym_detail}; mock-0x400 problems={mock_problems}; "
+              f"{tests_detail}; clean_problems={clean_problems}")
 
 
 def test_positive_nemotron_verdicts():
@@ -1666,7 +2158,7 @@ def test_negative_role_impersonation():
 # New checks may be added; these names must keep appearing.
 # Equals the total reported in test_report.json (the three gate checks below
 # are counted in it) and the floor in .github/workflows/triad-regression.yml.
-MINIMUM_TEST_COUNT = 82
+MINIMUM_TEST_COUNT = 85
 _GATE_CHECK_COUNT = 3
 
 REQUIRED_PRESERVATION_TEST_NAMES = frozenset([
@@ -1712,8 +2204,11 @@ REQUIRED_PRESERVATION_TEST_NAMES = frozenset([
     "Mock 0x400 reparse point below the fixture root is pruned and not read through (all platforms)",
     "Symlinked subdirectory below the fixture root is not read through by verify_preserved",
     "Ancestors from the repo root down to the preservation fixture root are regular directories",
+    "Ancestors from the repo root down to the triad runner directory are regular directories",
     "Writes and deletes do not escape a temp tree when receipts/neuro is a symlink",
     "Symlinked or reparse-point ancestor above the fixture root is rejected",
+    "Nothing is read through a symlinked or reparse-point ancestor before the ancestor check fails",
+    "Symlinked or reparse-point ancestor of the runner directory is rejected",
 ])
 
 
@@ -1760,6 +2255,8 @@ def run_all_tests():
         test_negative_reparse_points_not_followed,
         test_negative_no_write_through_symlinked_subdir,
         test_negative_ancestor_chain_rejected,
+        test_negative_no_read_through_unsafe_ancestor,
+        test_negative_runner_ancestor_rejected,
     ]
     for fn in suites:
         try:
