@@ -28,6 +28,78 @@ jobs:
       - name: Run Operational Triad Regression Test
         run: python tests/operational-triad/run_triad_tests.py --quiet
 
+      - name: Assert report total >= 87, skipped == 0 and real junction tests ran
+        shell: python
+        run: |
+          import json
+          import os
+          import sys
+
+          path = os.path.join("tests", "operational-triad", "test_report.json")
+          if not os.path.isfile(path):
+              print(f"FAIL: missing report {path}")
+              sys.exit(1)
+
+          with open(path, encoding="utf-8") as handle:
+              report = json.load(handle)
+
+          total = report.get("total")
+          skipped = report.get("skipped")
+          tests = report.get("tests")
+          tests_len = len(tests) if isinstance(tests, list) else None
+          print(
+              f"CI floor check: total={total!r} skipped={skipped!r} "
+              f"tests_len={tests_len!r}"
+          )
+
+          errors = []
+          if not isinstance(total, int) or total < 87:
+              errors.append(f"total must be an integer >= 87, got {total!r}")
+          if not isinstance(skipped, int) or skipped != 0:
+              errors.append(f"skipped must be 0, got {skipped!r}")
+          if not isinstance(tests, list) or (
+              isinstance(total, int) and len(tests) != total
+          ):
+              errors.append(
+                  "tests array length must equal total, "
+                  f"got {tests_len!r}"
+              )
+
+          # Condition F: on this Windows runner the junction tests must have
+          # created REAL junctions (not the 0x400 mock) and passed.
+          if sys.platform == "win32" and isinstance(tests, list):
+              for prefix in (
+                  "Junction as fixture root",
+                  "Junction below the fixture root",
+              ):
+                  hits = [
+                      t for t in tests
+                      if isinstance(t, dict)
+                      and str(t.get("name", "")).startswith(prefix)
+                  ]
+                  if len(hits) != 1:
+                      errors.append(f"expected exactly one {prefix!r} test, got {len(hits)}")
+                      continue
+                  hit = hits[0]
+                  detail = str(hit.get("detail", ""))
+                  print(f"junction evidence: {hit.get('name')!r} passed={hit.get('passed')!r} "
+                        f"skipped={hit.get('skipped')!r} detail={detail}")
+                  if (
+                      hit.get("passed") is not True
+                      or hit.get("skipped") is not False
+                      or "mode=real-junction" not in detail
+                      or "FAILED" in detail
+                      or "tag=0xa0000003" not in detail
+                  ):
+                      errors.append(f"{prefix!r} did not run as a passing real-junction test")
+
+          if errors:
+              for err in errors:
+                  print(f"FAIL: {err}")
+              sys.exit(1)
+
+          print("OK: report total >= 87, skipped == 0, real junction tests ran")
+
       - name: Upload test report (JSON)
         if: always()
         uses: actions/upload-artifact@v4
