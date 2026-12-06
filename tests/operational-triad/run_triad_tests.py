@@ -18,6 +18,7 @@ Exit codes:
     2 = test harness error
 """
 
+import ast
 import hashlib
 import json
 import os
@@ -264,7 +265,7 @@ def test_positive_full_triad():
         workspace = pathlib.Path(tmpdir)
 
         # HERMES: retrieve doctrine (schema fixture), produce plan
-        schema = json.loads(read_regular_file_bytes(EXPECTED_SCHEMA_PATH).decode("utf-8"))
+        schema = json.loads(read_checkout_schema().decode("utf-8"))
         check(bool(schema), "HERMES retrieves doctrine schema", cat)
 
         # HERMES: produce execution packet
@@ -473,7 +474,16 @@ def fixture_tree_problems(root):
 
     Symlinks, junctions and other reparse points below the root are listed
     and never descended into.
+
+    If root sits under the checkout and an ancestor is a symlink or
+    reparse point, return those ancestor problems and do not walk
+    children through it (condition H2).
     """
+    root = pathlib.Path(root)
+    if _path_is_under(root, PROJECT_ROOT):
+        ancestor = checkout_ancestor_problems()
+        if ancestor:
+            return list(ancestor)
     problems = list(fixture_root_problems(root))
     if problems:
         return problems
@@ -591,6 +601,9 @@ def iter_tree_entries(root):
     a snapshot or copy.
     """
     root = pathlib.Path(root)
+    # Do not walk a checkout tree through a non-regular ancestor (H2).
+    if _path_is_under(root, PROJECT_ROOT) and checkout_ancestor_problems():
+        return
     # followlinks=False does not protect a symlink/junction supplied as
     # the walk root; refuse to descend into a non-regular directory.
     if not is_regular_dir(root):
@@ -634,6 +647,21 @@ def read_regular_file_bytes(path):
         return b"".join(chunks)
     finally:
         os.close(fd)
+
+
+def read_checkout_schema():
+    """Read expected_schema.json only through a clean ancestor chain (H2).
+
+    The full-triad suite and the no-read spy both call this helper. The
+    spy calls it even when the ancestor check already failed, so that
+    removing this gate produces a spy hit and fails the test (X1f).
+    """
+    problems = checkout_ancestor_problems()
+    if problems:
+        raise OSError(
+            "refusing to read checkout schema through an unsafe ancestor: "
+            + "; ".join(problems))
+    return read_regular_file_bytes(EXPECTED_SCHEMA_PATH)
 
 
 def snapshot_tree(root):
@@ -967,10 +995,31 @@ def test_negative_preservation_detects_tampering():
     memory = "memory/genesis-rag-growth/triad-smoke-test-20260801.md"
     # Do not follow a substituted source root, a dirty tree, or a
     # non-regular ancestor just to build tamper copies (condition G, H).
+    # Ancestor check FIRST so a dirty fixtures/ is not listed (H2).
+    source_ancestor_problems = checkout_ancestor_problems()
+    if source_ancestor_problems:
+        reason = "; ".join(source_ancestor_problems)
+        check(False,
+              "Fixture root replaced by symlink to identical tree detected", cat,
+              "cannot copy; source tree is not safe: " + reason)
+        for name in (
+            "Same-name, same-size verdict rewrite: filename check passes, hash check FAILS",
+            "Single-bit mutation detected by sha256 (size unchanged)",
+            "Deleted receipt detected",
+            "Truncated memory entry detected",
+            "Artifact replaced by directory detected",
+            "Unexpected new file in receipt store detected by snapshot diff",
+            "Dangling symlink in receipt store detected by snapshot (not followed)",
+            "Directory symlink recorded without following the target",
+            "Artifact replaced by dangling symlink detected",
+            "Artifact replaced by symlink to identical copy detected",
+        ):
+            check(False, name, cat,
+                  "cannot copy; source tree is not safe: " + reason)
+        return
     source_root_problems = fixture_root_problems(PRESERVATION_ROOT)
     source_tree_problems = fixture_tree_problems(PRESERVATION_ROOT)
-    source_ancestor_problems = ancestor_chain_problems(PRESERVATION_ROOT, PROJECT_ROOT)
-    if source_root_problems or source_tree_problems or source_ancestor_problems:
+    if source_root_problems or source_tree_problems:
         reason = "; ".join(
             source_root_problems or source_tree_problems or source_ancestor_problems)
         if source_root_problems:
@@ -1278,11 +1327,17 @@ def test_negative_reparse_points_not_followed():
     n_symdir = "Symlinked subdirectory below the fixture root is not read through by verify_preserved"
     all_names = (n_root, n_below, n_mock_root, n_mock_below, n_symdir)
 
+    # Ancestor check FIRST. Do not call fixture_tree_problems just to
+    # build a reason string — that would list through a dirty fixtures/
+    # after the safety check has already rejected it (H2 / Copilot).
+    source_ancestor_problems = checkout_ancestor_problems()
+    if source_ancestor_problems:
+        reason = "; ".join(source_ancestor_problems)
+        for name in all_names:
+            check(False, name, cat, "cannot copy; source tree is not safe: " + reason)
+        return
     if not checkout_is_safe_to_copy():
-        reason = "; ".join(
-            fixture_tree_problems(PRESERVATION_ROOT)
-            or ancestor_chain_problems(PRESERVATION_ROOT, PROJECT_ROOT)
-        )
+        reason = "; ".join(fixture_tree_problems(PRESERVATION_ROOT))
         for name in all_names:
             check(False, name, cat, "cannot copy; source tree is not safe: " + reason)
         return
@@ -1622,6 +1677,12 @@ N_NO_READ = (
 N_RUNNER = (
     "Symlinked or reparse-point ancestor of the runner directory is rejected"
 )
+N_SUITES_SPY = (
+    "Tamper and reparse suites do not list or open through a symlinked or reparse-point fixtures ancestor"
+)
+N_REPORTS = (
+    "Reports are not written through a symlinked or reparse runner directory and SCRIPT_DIR call sites stay unresolved"
+)
 
 
 class _CheckoutRedirect:
@@ -1764,12 +1825,13 @@ def _exercise_gated_reads():
     manifest = load_preservation_manifest()
     verify = verify_preserved(PRESERVATION_ROOT, PINNED_PRESERVED_ARTIFACTS)
     snap = snapshot_tree(PRESERVATION_ROOT)
-    # The full-triad schema read is also gated; try the same path.
+    # Always exercise the schema-read helper, even when ancestors are
+    # already flagged. Calling it only when `not problems` makes
+    # schema_read=False true by construction and hides a removed gate (X1f).
     schema_read = False
     try:
-        if not problems:
-            read_regular_file_bytes(EXPECTED_SCHEMA_PATH)
-            schema_read = True
+        read_checkout_schema()
+        schema_read = True
     except OSError:
         schema_read = False
     return problems, manifest, verify, snap, schema_read
@@ -1951,6 +2013,317 @@ def test_negative_runner_ancestor_rejected():
         check(sym_ok and mock_ok and tests_flagged and clean_ok, N_RUNNER, cat,
               f"{sym_detail}; mock-0x400 problems={mock_problems}; "
               f"{tests_detail}; clean_problems={clean_problems}")
+
+
+
+def _call_suites_without_polluting_results(fns):
+    """Run suite functions but restore the outer results list."""
+    saved = results[:]
+    try:
+        results.clear()
+        for fn in fns:
+            fn()
+        recorded = results[:]
+    finally:
+        results[:] = saved
+    return recorded
+
+
+def _pin_unresolved_call_sites():
+    """Inspect this file so a use-site Path.resolve() or a removed
+    schema-read / report-path helper fails the test (probes X2, X1f).
+    """
+    src_path = _absolute_unresolved(__file__)
+    src = src_path.read_text(encoding="utf-8")
+    problems = []
+    if "SCRIPT_DIR = _absolute_unresolved(__file__).parent" not in src:
+        problems.append(
+            "SCRIPT_DIR is not assigned from _absolute_unresolved(__file__).parent")
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as exc:
+        return False, f"cannot parse runner source: {exc}"
+
+    def is_file_name(node):
+        return isinstance(node, ast.Name) and node.id == "__file__"
+
+    def is_path_of_file(node):
+        if not isinstance(node, ast.Call):
+            return False
+        func = node.func
+        named_path = (
+            (isinstance(func, ast.Name) and func.id == "Path")
+            or (isinstance(func, ast.Attribute) and func.attr == "Path")
+        )
+        return named_path and any(is_file_name(a) for a in node.args)
+
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "resolve"):
+            continue
+        if is_file_name(n.func.value) or is_path_of_file(n.func.value):
+            problems.append(
+                "a Path(__file__).resolve() call site would hide a "
+                "symlinked runner dir")
+            break
+
+    def func(name):
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == name:
+                return node
+        return None
+
+    def called(fn_node, name):
+        if fn_node is None:
+            return False
+        for n in ast.walk(fn_node):
+            if isinstance(n, ast.Call):
+                f = n.func
+                if isinstance(f, ast.Name) and f.id == name:
+                    return True
+        return False
+
+    def uses_resolve(fn_node):
+        if fn_node is None:
+            return True
+        for n in ast.walk(fn_node):
+            if isinstance(n, ast.Attribute) and n.attr == "resolve":
+                return True
+        return False
+
+    for name in ("report_output_paths", "write_json_report",
+                 "write_ascii_report_file", "_write_reports",
+                 "read_checkout_schema", "test_positive_full_triad"):
+        node = func(name)
+        if node is None:
+            problems.append(f"missing function {name}")
+            continue
+        if uses_resolve(node):
+            problems.append(f"{name} uses Path.resolve()")
+
+    for name in ("write_json_report", "write_ascii_report_file", "_write_reports"):
+        node = func(name)
+        if not called(node, "report_output_paths"):
+            problems.append(f"{name} does not call report_output_paths")
+        if not called(node, "_runner_dir_safe_to_write"):
+            problems.append(f"{name} does not call _runner_dir_safe_to_write")
+
+    triad = func("test_positive_full_triad")
+    if not called(triad, "read_checkout_schema"):
+        problems.append("test_positive_full_triad does not call read_checkout_schema")
+    schema = func("read_checkout_schema")
+    if not called(schema, "checkout_ancestor_problems"):
+        problems.append("read_checkout_schema does not call checkout_ancestor_problems")
+    exercise = func("_exercise_gated_reads")
+    if not called(exercise, "read_checkout_schema"):
+        problems.append("_exercise_gated_reads does not call read_checkout_schema")
+    # The schema helper must be invoked unconditionally in the spy path
+    # (not only under `if not problems`).
+    if exercise is not None:
+        for n in ast.walk(exercise):
+            if isinstance(n, ast.If):
+                # flag an `if not problems: read_checkout_schema()` wrapper
+                test = n.test
+                guarded = False
+                if (isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+                        and isinstance(test.operand, ast.Name)
+                        and test.operand.id == "problems"):
+                    if any(isinstance(x, ast.Call) and isinstance(x.func, ast.Name)
+                           and x.func.id == "read_checkout_schema"
+                           for x in ast.walk(n)):
+                        guarded = True
+                if guarded:
+                    problems.append(
+                        "_exercise_gated_reads only calls read_checkout_schema "
+                        "when not problems (X1f vacuous)")
+    if problems:
+        return False, "; ".join(problems)
+    return True, "call sites pinned"
+
+
+def test_negative_no_list_through_unsafe_ancestor_suites():
+    """Condition H2 remainder: the tamper and reparse suites must not
+    list or open through a symlinked or 0x400 fixtures/ ancestor.
+    """
+    cat = "NEGATIVE"
+    if not checkout_is_safe_to_copy():
+        check(False, N_SUITES_SPY, cat, "cannot set up; checkout source is not safe to copy")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="triad_suitesspy_") as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        def layout(name):
+            project = tmp / name / "project"
+            runner = project / "tests" / "operational-triad"
+            fixtures = runner / "fixtures"
+            leaf = fixtures / "preservation"
+            copy_tree_for_simulation(PRESERVATION_ROOT, leaf)
+            if EXPECTED_SCHEMA_PATH.is_file():
+                (fixtures / "expected_schema.json").write_bytes(
+                    read_regular_file_bytes(EXPECTED_SCHEMA_PATH))
+            if PRESERVATION_MANIFEST_PATH.is_file():
+                (fixtures / "preservation_manifest.json").write_bytes(
+                    read_regular_file_bytes(PRESERVATION_MANIFEST_PATH))
+            return project, runner, fixtures, leaf
+
+        def run_suites():
+            return _call_suites_without_polluting_results([
+                test_negative_preservation_detects_tampering,
+                test_negative_reparse_points_not_followed,
+            ])
+
+        # --- real symlink at fixtures/ ---------------------------------
+        project, runner, fixtures, leaf = layout("sym")
+        outside = tmp / "outside_fixtures"
+        copy_tree_for_simulation(fixtures, outside)
+        shutil.rmtree(fixtures)
+        try:
+            os.symlink(str(outside), fixtures, target_is_directory=True)
+            symlink_ok, symlink_err = True, ""
+        except OSError as exc:
+            symlink_ok, symlink_err = False, f"{type(exc).__name__}: {exc}"
+
+        if symlink_ok:
+            with _CheckoutRedirect(project, runner, fixtures, leaf):
+                with _ReadThroughSpy([outside, fixtures], allowed_exact=[fixtures]) as spy:
+                    run_suites()
+            # Listings or opens of children through the link are forbidden.
+            # lstat of the fixtures/ symlink itself is allowed.
+            listing_or_open = [
+                h for h in spy.hits
+                if h[0] in ("scandir", "walk", "open", "read", "copyfile")
+            ]
+            # Also forbid child lstats below fixtures/ (the ancestor check
+            # stops at the symlink and must not continue into the target).
+            child_lstat = [h for h in spy.hits if h[0] == "lstat"]
+            sym_ok = not listing_or_open and not child_lstat
+            sym_detail = f"real-symlink hits={spy.hits}"
+        else:
+            sym_ok, sym_detail = False, f"real-symlink creation FAILED (not skipped): {symlink_err}"
+
+        # --- 0x400 mock at fixtures/ -----------------------------------
+        project2, runner2, fixtures2, leaf2 = layout("mock")
+        with _CheckoutRedirect(project2, runner2, fixtures2, leaf2):
+            with fake_reparse_points(fixtures2):
+                with _ReadThroughSpy([fixtures2], allowed_exact=[fixtures2]) as spy2:
+                    run_suites()
+        listing_or_open2 = [
+            h for h in spy2.hits
+            if h[0] in ("scandir", "walk", "open", "read", "copyfile", "lstat")
+        ]
+        mock_ok = not listing_or_open2
+        mock_detail = f"mock-0x400 hits={spy2.hits}"
+
+        check(sym_ok and mock_ok, N_SUITES_SPY, cat,
+              f"{sym_detail}; {mock_detail}")
+
+
+def test_negative_reports_not_written_through_runner_symlink():
+    """Refuse to write the two report files through a symlinked or
+    reparse runner directory, and pin SCRIPT_DIR / report / schema
+    call sites so a use-site re-resolve (X2) or a vacuous schema spy
+    (X1f) fails this test.
+    """
+    cat = "NEGATIVE"
+    if not checkout_is_safe_to_copy():
+        check(False, N_REPORTS, cat, "cannot set up; checkout source is not safe to copy")
+        return
+
+    pin_ok, pin_detail = _pin_unresolved_call_sites()
+
+    with tempfile.TemporaryDirectory(prefix="triad_reports_") as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+
+        def layout(name):
+            project = tmp / name / "project"
+            runner = project / "tests" / "operational-triad"
+            fixtures = runner / "fixtures"
+            leaf = fixtures / "preservation"
+            runner.mkdir(parents=True)
+            leaf.mkdir(parents=True)
+            (runner / "placeholder.py").write_text("# placeholder\n", encoding="utf-8")
+            return project, runner, fixtures, leaf
+
+        def written_reports(target):
+            return sorted(
+                p.name for p in pathlib.Path(target).iterdir()
+                if p.name in ("test_report.json", "test_report.txt")
+            )
+
+        # Real symlink at tests/operational-triad.
+        project, runner, fixtures, leaf = layout("sym")
+        outside = tmp / "outside_runner"
+        shutil.copytree(runner, outside, symlinks=False)
+        shutil.rmtree(runner)
+        try:
+            os.symlink(str(outside), runner, target_is_directory=True)
+            symlink_ok, symlink_err = True, ""
+        except OSError as exc:
+            symlink_ok, symlink_err = False, f"{type(exc).__name__}: {exc}"
+
+        if symlink_ok:
+            unresolved = project / "tests" / "operational-triad"
+            before = written_reports(outside)
+            refused = False
+            err = ""
+            with _CheckoutRedirect(project, unresolved, fixtures, leaf):
+                try:
+                    write_json_report()
+                except OSError as exc:
+                    refused = True
+                    err = str(exc)
+                else:
+                    err = "write_json_report did not refuse"
+                try:
+                    write_ascii_report_file()
+                except OSError:
+                    refused = refused and True
+                else:
+                    refused = False
+                    err = err + "; write_ascii_report_file did not refuse"
+            after = written_reports(outside)
+            # Also no reports on the unresolved symlink path (write would
+            # have followed it into `outside`).
+            after_link = written_reports(unresolved)
+            sym_ok = refused and after == before and after_link == before
+            sym_detail = (f"real-symlink refused={refused} err={err!r} "
+                          f"before={before} after={after} after_link={after_link}")
+        else:
+            sym_ok, sym_detail = False, f"real-symlink creation FAILED (not skipped): {symlink_err}"
+
+        # 0x400 mock of the runner directory.
+        project2, runner2, fixtures2, leaf2 = layout("mock")
+        before2 = written_reports(runner2)
+        refused2 = False
+        with _CheckoutRedirect(project2, runner2, fixtures2, leaf2):
+            with fake_reparse_points(runner2):
+                try:
+                    write_json_report()
+                    write_ascii_report_file()
+                except OSError:
+                    refused2 = True
+        after2 = written_reports(runner2)
+        mock_ok = refused2 and after2 == before2
+        mock_detail = f"mock-0x400 refused={refused2} before={before2} after={after2}"
+
+        # Clean runner dir may be written (temp, then cleaned up).
+        project3, runner3, fixtures3, leaf3 = layout("clean")
+        with _CheckoutRedirect(project3, runner3, fixtures3, leaf3):
+            jp, ap = report_output_paths()
+            clean_safe = _runner_dir_safe_to_write(jp) and _runner_dir_safe_to_write(ap)
+            write_json_report()
+            write_ascii_report_file()
+            clean_written = jp.is_file() and ap.is_file()
+            if jp.is_file():
+                jp.unlink()
+            if ap.is_file():
+                ap.unlink()
+        clean_ok = clean_safe and clean_written
+
+        check(pin_ok and sym_ok and mock_ok and clean_ok, N_REPORTS, cat,
+              f"pin={pin_detail}; {sym_detail}; {mock_detail}; "
+              f"clean_safe={clean_safe} clean_written={clean_written}")
 
 
 def test_positive_nemotron_verdicts():
@@ -2158,7 +2531,7 @@ def test_negative_role_impersonation():
 # New checks may be added; these names must keep appearing.
 # Equals the total reported in test_report.json (the three gate checks below
 # are counted in it) and the floor in .github/workflows/triad-regression.yml.
-MINIMUM_TEST_COUNT = 85
+MINIMUM_TEST_COUNT = 87
 _GATE_CHECK_COUNT = 3
 
 REQUIRED_PRESERVATION_TEST_NAMES = frozenset([
@@ -2209,6 +2582,8 @@ REQUIRED_PRESERVATION_TEST_NAMES = frozenset([
     "Symlinked or reparse-point ancestor above the fixture root is rejected",
     "Nothing is read through a symlinked or reparse-point ancestor before the ancestor check fails",
     "Symlinked or reparse-point ancestor of the runner directory is rejected",
+    "Tamper and reparse suites do not list or open through a symlinked or reparse-point fixtures ancestor",
+    "Reports are not written through a symlinked or reparse runner directory and SCRIPT_DIR call sites stay unresolved",
 ])
 
 
@@ -2257,6 +2632,8 @@ def run_all_tests():
         test_negative_ancestor_chain_rejected,
         test_negative_no_read_through_unsafe_ancestor,
         test_negative_runner_ancestor_rejected,
+        test_negative_no_list_through_unsafe_ancestor_suites,
+        test_negative_reports_not_written_through_runner_symlink,
     ]
     for fn in suites:
         try:
@@ -2319,8 +2696,42 @@ def print_ascii_report():
     report = "\n".join(lines)
     return report
 
+def report_output_paths():
+    """JSON and ASCII report paths, always under the unresolved SCRIPT_DIR.
+
+    Call sites must use this helper. They must not recompute the path
+    with Path(__file__).resolve(), which would hide a symlinked runner
+    directory (probe X2).
+    """
+    return SCRIPT_DIR / "test_report.json", SCRIPT_DIR / "test_report.txt"
+
+
+def _runner_dir_safe_to_write(dest=None):
+    """False if the runner directory or the report path's ancestors are
+    a symlink or reparse point. The two report files must not be written
+    through such a path.
+    """
+    problems = ancestor_chain_problems(
+        SCRIPT_DIR, PROJECT_ROOT, label="runner ancestor")
+    if problems:
+        return False
+    if dest is not None:
+        dest = pathlib.Path(dest)
+        parent = dest.parent
+        if _path_is_under(parent, PROJECT_ROOT) or parent == pathlib.Path(PROJECT_ROOT):
+            if ancestor_chain_problems(
+                    parent, PROJECT_ROOT, label="report path ancestor"):
+                return False
+    return True
+
+
 def write_json_report():
     """Write machine-readable JSON report."""
+    json_path, _ascii_path = report_output_paths()
+    if not _runner_dir_safe_to_write(json_path):
+        raise OSError(
+            "refusing to write test_report.json through a non-regular "
+            "runner directory")
     passed = sum(1 for r in results if r.passed and not r.skipped)
     skipped = sum(1 for r in results if r.skipped)
     failed = sum(1 for r in results if not r.passed and not r.skipped)
@@ -2346,19 +2757,31 @@ def write_json_report():
             for r in results
         ],
     }
-    REPORT_JSON_PATH.write_text(
+    json_path.write_text(
         json.dumps(report, indent=2), encoding="utf-8"
     )
-    return REPORT_JSON_PATH
+    return json_path
+
 
 def write_ascii_report_file():
     """Write human-readable ASCII report to file."""
+    ascii_path = report_output_paths()[1]
+    if not _runner_dir_safe_to_write(ascii_path):
+        raise OSError(
+            "refusing to write test_report.txt through a non-regular "
+            "runner directory")
     report = print_ascii_report()
-    REPORT_ASCII_PATH.write_text(report, encoding="utf-8")
-    return REPORT_ASCII_PATH
+    ascii_path.write_text(report, encoding="utf-8")
+    return ascii_path
+
 
 def _write_reports(output_json, quiet):
     """Write JSON and ASCII reports. Best-effort; never used to hide a failure."""
+    json_path, ascii_path = report_output_paths()
+    if not _runner_dir_safe_to_write(json_path) or not _runner_dir_safe_to_write(ascii_path):
+        raise OSError(
+            "refusing to write triad reports through a non-regular "
+            "runner directory")
     json_path = write_json_report()
     ascii_path = write_ascii_report_file()
     if output_json:
