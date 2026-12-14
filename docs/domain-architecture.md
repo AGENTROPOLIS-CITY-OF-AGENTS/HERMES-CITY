@@ -11,7 +11,8 @@ neurometax.com
     ├── HERMES-CITY
     ├── CHAOS RANK
     ├── 789 STUDIOS
-    ├── NTRU / BLACK TIARAS
+    ├── TRUST54 (technical trust; no execution authority)
+    ├── BLACK TIARAS (separate support layer)
     └── FEN
 ```
 
