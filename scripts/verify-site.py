@@ -28,6 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAGES = [
     "index.html",
     "community/index.html",
+    "community/docking/index.html",
     "social/index.html",
     "super-hermes/index.html",
 ]
