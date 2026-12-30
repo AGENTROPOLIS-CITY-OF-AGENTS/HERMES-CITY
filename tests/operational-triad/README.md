@@ -25,6 +25,7 @@ tests/operational-triad/
   fixtures/
     expected_output.txt       Expected file content for smoke test
     expected_schema.json      Expected packet schema and validation rules
+    preservation/             Tracked public-safe stand-ins for the 2026-08-01 smoke receipts and memory entry
 ```
 
 ## Running
@@ -62,7 +63,7 @@ Exit codes:
 | Test | What it verifies |
 |------|-----------------|
 | test_positive_full_triad | Full HERMES -> NEMOCLAW -> NEMOTRON cycle: doctrine retrieval, 16-field packet, bounded execution, exact output, PASS verdict, receipt, memory writeback, no financial authority, human authority retained |
-| test_positive_existing_receipts_intact | The original 4 smoke test receipts + 1 memory entry are preserved on disk |
+| test_positive_existing_receipts_intact | Tracked public-safe fixtures for the 4 smoke receipts + 1 memory entry remain present and content-intact |
 | test_positive_nemotron_verdicts | NEMOTRON can correctly issue PASS, FAIL, and QUARANTINE verdicts |
 
 ### Negative Tests (8 suites)
@@ -82,7 +83,7 @@ Exit codes:
 
 - Local workspace only — no network calls, no external services
 - Does not modify core Hermes source
-- Does not modify the existing smoke test artifacts (receipts, memory entry)
+- Does not modify the tracked preservation fixtures or any local smoke-test artifacts
 - Test workspaces use tempdir — cleaned up automatically
 - No git operations performed by the test runner
 
@@ -96,15 +97,13 @@ rm -rf tests/operational-triad/
 ```
 
 This removes all test files, fixtures, and generated reports. It does NOT touch:
-- receipts/neuro/
-- memory/genesis-rag-growth/
 - config/neuro-operating-profile.json
 - SOUL.md
 - skins/agentropolis.yaml
 - config.yaml
 - triad-smoke-test.txt
 
-The existing smoke test receipts and memory entry are preserved separately and are not affected by running or removing this test suite.
+The original 2026-08-01 smoke receipts and memory entry were never committed to this public repository. The preservation gate uses tracked synthetic fixtures under `tests/operational-triad/fixtures/preservation/` so a clean checkout can reproduce the check. Do not restore private operational receipts into this public tree.
 
 ## Not Production-Ready
 
