@@ -28,6 +28,9 @@ jobs:
       - name: Run Operational Triad Regression Test
         run: python tests/operational-triad/run_triad_tests.py --quiet
 
+      - name: Run PR 96 review regression tests
+        run: python tests/operational-triad/test_review_regressions.py
+
       - name: Assert report total >= 87, skipped == 0 and real junction tests ran
         shell: python
         run: |
