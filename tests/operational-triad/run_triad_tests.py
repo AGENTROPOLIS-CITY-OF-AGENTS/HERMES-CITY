@@ -325,9 +325,10 @@ def test_positive_existing_receipts_intact():
         detail = f"path: {path}"
         intact = False
         if path.is_file():
-            raw = path.read_bytes()
-            digest = hashlib.sha256(raw).hexdigest()
-            text = raw.decode("utf-8")
+            # Hash LF-normalized UTF-8 so Windows CI checkouts (CRLF) match
+            # the pinned digests from the repository blobs (LF).
+            text = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
             intact = (
                 digest == artifact["sha256"]
                 and artifact["marker"] in text
