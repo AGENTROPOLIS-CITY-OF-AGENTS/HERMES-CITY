@@ -633,7 +633,7 @@ def read_regular_file_bytes(path):
     path = pathlib.Path(path)
     if not is_regular_file(path):
         raise OSError(f"not a regular file: {path}")
-    flags = os.O_RDONLY
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     fd = os.open(path, flags)
@@ -1736,23 +1736,25 @@ class _ReadThroughSpy:
         self.forbidden = [pathlib.Path(p) for p in forbidden_roots]
         self.allowed_exact = {str(pathlib.Path(p)) for p in allowed_exact}
 
-    def _through(self, path):
+    def _through(self, path, operation):
+        # os.open/scandir may also accept an existing integer descriptor.
+        # This spy observes pathname operations; descriptors have no path here.
+        if isinstance(path, int):
+            return False
         path = pathlib.Path(path)
-        if str(path) in self.allowed_exact:
+        if operation == "lstat" and str(path) in self.allowed_exact:
             return False
         for root in self.forbidden:
             try:
                 path.relative_to(root)
-                if path != root:
-                    return True
+                return True
             except ValueError:
                 pass
             try:
                 resolved = path.resolve()
                 root_res = root.resolve()
                 resolved.relative_to(root_res)
-                if resolved != root_res:
-                    return True
+                return True
             except (ValueError, OSError):
                 pass
         return False
@@ -1768,32 +1770,32 @@ class _ReadThroughSpy:
         spy = self
 
         def wrapped_lstat(path):
-            if spy._through(path):
+            if spy._through(path, "lstat"):
                 spy.hits.append(("lstat", str(path)))
             return spy._real_lstat(path)
 
         def wrapped_read(path):
-            if spy._through(path):
+            if spy._through(path, "read"):
                 spy.hits.append(("read", str(path)))
             return spy._real_read(path)
 
         def wrapped_open(path, *args, **kwargs):
-            if spy._through(path):
+            if spy._through(path, "open"):
                 spy.hits.append(("open", str(path)))
             return spy._real_open(path, *args, **kwargs)
 
         def wrapped_walk(top, *args, **kwargs):
-            if spy._through(top):
+            if spy._through(top, "walk"):
                 spy.hits.append(("walk", str(top)))
             return spy._real_walk(top, *args, **kwargs)
 
         def wrapped_scandir(path="."):
-            if spy._through(path):
+            if spy._through(path, "scandir"):
                 spy.hits.append(("scandir", str(path)))
             return spy._real_scandir(path)
 
         def wrapped_copyfile(src, dst, *args, **kwargs):
-            if spy._through(src) or spy._through(dst):
+            if spy._through(src, "copyfile") or spy._through(dst, "copyfile"):
                 spy.hits.append(("copyfile", str(src)))
             return spy._real_copyfile(src, dst, *args, **kwargs)
 
@@ -2036,13 +2038,26 @@ def _pin_unresolved_call_sites():
     src_path = _absolute_unresolved(__file__)
     src = src_path.read_text(encoding="utf-8")
     problems = []
-    if "SCRIPT_DIR = _absolute_unresolved(__file__).parent" not in src:
-        problems.append(
-            "SCRIPT_DIR is not assigned from _absolute_unresolved(__file__).parent")
     try:
         tree = ast.parse(src)
     except SyntaxError as exc:
         return False, f"cannot parse runner source: {exc}"
+
+    expected = ast.parse("SCRIPT_DIR = _absolute_unresolved(__file__).parent").body[0]
+    assignments = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+        else:
+            continue
+        if any(isinstance(n, ast.Name) and n.id == "SCRIPT_DIR"
+               for target in targets for n in ast.walk(target)):
+            assignments.append(node)
+    if len(assignments) != 1 or ast.dump(assignments[0]) != ast.dump(expected):
+        problems.append(
+            "SCRIPT_DIR is not assigned from _absolute_unresolved(__file__).parent")
 
     def is_file_name(node):
         return isinstance(node, ast.Name) and node.id == "__file__"
@@ -2608,11 +2623,11 @@ def apply_suite_gates():
 
 
 def run_all_tests():
-    """Run all test suites and return results.
+    """Run all test suites and return the number of harness errors.
 
     Each suite is isolated so a corrupted fixture that raises does not
     prevent later suites (or the report) from running. The exception is
-    recorded as a FAIL.
+    recorded as a FAIL and signaled to main after all suites finish.
     """
     suites = [
         test_positive_full_triad,
@@ -2635,12 +2650,15 @@ def run_all_tests():
         test_negative_no_list_through_unsafe_ancestor_suites,
         test_negative_reports_not_written_through_runner_symlink,
     ]
+    harness_errors = 0
     for fn in suites:
         try:
             fn()
         except Exception as exc:
+            harness_errors += 1
             record(f"Harness error in {fn.__name__}", "NEGATIVE", False,
                    f"{type(exc).__name__}: {exc}")
+    return harness_errors
 
 def print_ascii_report():
     """Print human-readable ASCII report."""
@@ -2718,11 +2736,47 @@ def _runner_dir_safe_to_write(dest=None):
     if dest is not None:
         dest = pathlib.Path(dest)
         parent = dest.parent
-        if _path_is_under(parent, PROJECT_ROOT) or parent == pathlib.Path(PROJECT_ROOT):
-            if ancestor_chain_problems(
-                    parent, PROJECT_ROOT, label="report path ancestor"):
+        # Never accept a destination outside the unresolved runner directory.
+        if (not _path_is_under(parent, SCRIPT_DIR) or ".." in dest.parts
+                or ancestor_chain_problems(
+                    parent, PROJECT_ROOT, label="report path ancestor")):
+            return False
+        kind, _ = classify_entry(dest)
+        if kind == "missing":
+            # classify_entry's lstat helper also maps other OSErrors to
+            # missing. Permit only a genuinely absent destination.
+            try:
+                dest.lstat()
+            except FileNotFoundError:
+                return True
+            except OSError:
                 return False
+            return False
+        return kind == "file"
     return True
+
+
+def _replace_report_text(dest, text):
+    """Replace a checked report rather than truncating an existing inode.
+
+    The runner directory must be controlled by the local test operator;
+    ancestor checks are not a race-proof sandbox against concurrent renames.
+    """
+    if not _runner_dir_safe_to_write(dest):
+        raise OSError(f"unsafe report destination: {dest}")
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=dest.parent, prefix=".triad-report-",
+                                         delete=False) as handle:
+            temp_path = pathlib.Path(handle.name)
+            handle.write(text)
+        if not _runner_dir_safe_to_write(dest):
+            raise OSError(f"unsafe report destination: {dest}")
+        os.replace(temp_path, dest)
+    finally:
+        if temp_path is not None and _runner_dir_safe_to_write(temp_path):
+            temp_path.unlink(missing_ok=True)
 
 
 def write_json_report():
@@ -2757,9 +2811,7 @@ def write_json_report():
             for r in results
         ],
     }
-    json_path.write_text(
-        json.dumps(report, indent=2), encoding="utf-8"
-    )
+    _replace_report_text(json_path, json.dumps(report, indent=2))
     return json_path
 
 
@@ -2771,7 +2823,7 @@ def write_ascii_report_file():
             "refusing to write test_report.txt through a non-regular "
             "runner directory")
     report = print_ascii_report()
-    ascii_path.write_text(report, encoding="utf-8")
+    _replace_report_text(ascii_path, report)
     return ascii_path
 
 
@@ -2803,7 +2855,8 @@ def main():
     # raises before the suite finishes. Reports written in `finally` so an
     # abort cannot leave stale artifacts.
     try:
-        run_all_tests()
+        if run_all_tests():
+            exit_code = 2
         apply_suite_gates()
     except Exception as exc:
         record("Harness aborted before completing the suite", "NEGATIVE", False,
